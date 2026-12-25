@@ -37,14 +37,14 @@ web/compiler/compiler.tar: web/compiler/build.sh web/compiler/compile.c web/comp
 page: web/heisenbox.wasm web/compiler/compiler.tar
 	sh web/build.sh build/site
 
-build/web/%.o: src/%.c $(wildcard src/*.h) src/interp.inc Makefile | build
+build/web/%.o: src/%.c $(wildcard src/*.h) src/interp.inc Makefile | build/web
 	$(WASM_CC) $(WASM_FLAGS) $(FLAGS) -c -o $@ $<
 
-build/web/memory.o: web/memory.c Makefile | build
+build/web/memory.o: web/memory.c Makefile | build/web
 	$(WASM_CC) $(WASM_FLAGS) $(FLAGS) -c -o $@ $<
 
-build:
-	mkdir -p build/web
+build build/web:
+	mkdir -p $@
 
 test: heisenbox $(TESTS)
 	build/isa_test tests/isa/riscv-tests.tar

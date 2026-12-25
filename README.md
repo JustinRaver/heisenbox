@@ -57,14 +57,16 @@ which one thread writes and another one makes checkpoints: [bench/sqlite/wal.c](
 curl -L https://github.com/JustinRaver/heisenbox/releases/latest/download/heisenbox-macos-arm64.tar.gz | tar xz
 ```
 
-There is also `heisenbox-linux-arm64` and `heisenbox-linux-x86_64`. Nothing else has to be installed.
+There is also `heisenbox-linux-arm64` and `heisenbox-linux-x86_64`. The folder contains the program and `guest.img`,
+the Linux for the box. Nothing else has to be installed.
 
 ### Build the program for the box
 
 It has to be a program for Linux on RISC-V. For most compilers this is an option. The [examples](examples) are small
 programs with a race.
 
-**C and C++**, here with [zig](https://ziglang.org), which brings all the libraries (`pip install ziglang` is enough):
+**C and C++**, here with [zig](https://ziglang.org), which brings all the libraries (after `pip install ziglang`, the
+command is `python3 -m ziglang cc`):
 
 ```
 zig cc -target riscv64-linux-musl -static -g -O1 -o cache cache.c

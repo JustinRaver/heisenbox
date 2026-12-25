@@ -18,10 +18,17 @@
 // The interpreter is a chain of tail calls. preserve_none lets the compiler keep the few
 // values every handler needs in registers across the whole chain.
 #define MUSTTAIL __attribute__((musttail))
+#if defined(__x86_64__) && defined(__has_feature)
+#if __has_feature(address_sanitizer)  // clang 19 stops with an internal error if it gets both
+#define PRESERVE_NONE
+#endif
+#endif
+#ifndef PRESERVE_NONE
 #if defined(__has_attribute) && __has_attribute(preserve_none)
 #define PRESERVE_NONE __attribute__((preserve_none))
 #else
 #define PRESERVE_NONE
+#endif
 #endif
 
 // WebAssembly cannot tell the flags of a floating-point operation, nor round in another way.
