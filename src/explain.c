@@ -19,8 +19,8 @@ typedef struct {
 
 static int32_t process_of(const telling_t *t, uint32_t thread) { return t->n->threads[thread].process; }
 
-static bool name_block(telling_t *t, const entry_t *e, char *out, size_t size) {
-  const block_t *b = heap_find(&t->w->heap, process_of(t, e->thread), e->access.va, e->order);
+static bool name_block(telling_t *t, uint32_t thread, uint64_t va, uint64_t order, char *out, size_t size) {
+  const block_t *b = heap_find(&t->w->heap, process_of(t, thread), va, order);
   story_t *s = t->story;
   uint32_t i = 0;
   if (!b) return false;
@@ -35,7 +35,7 @@ static bool name_block(telling_t *t, const entry_t *e, char *out, size_t size) {
       s->pieces[i].freed_at = name_stack(t->n, b->freer, b->freed_at.pc, b->freed_at.back, b->freed_at.depth);
     }
   }
-  uint64_t offset = e->access.va - b->start;
+  uint64_t offset = va - b->start;
   if (offset) snprintf(out, size, "block %c+%llu", 'A' + (int)i, (unsigned long long)offset);
   else snprintf(out, size, "block %c", 'A' + (int)i);
   return true;
@@ -76,10 +76,15 @@ static bool name_stack_memory(const telling_t *t, const entry_t *e, char *out, s
 }
 
 static void name_memory(telling_t *t, const entry_t *e, char *out, size_t size) {
-  if (name_variable(t->n, e->thread, e->access.va, out, size) || name_block(t, e, out, size) || name_shared_file(t, e, out, size) ||
-      name_stack_memory(t, e, out, size))
+  if (name_variable(t->n, e->thread, e->access.va, out, size) || name_block(t, e->thread, e->access.va, e->order, out, size) ||
+      name_shared_file(t, e, out, size) || name_stack_memory(t, e, out, size))
     return;
   snprintf(out, size, "0x%llx", (unsigned long long)e->access.va);
+}
+
+static void name_target(telling_t *t, const entry_t *e, uint64_t value, char *out, size_t size) {
+  bool address = e->access.size == 8 && value % 8 == 0;
+  if (!address || (!name_variable(t->n, e->thread, value, out, size) && !name_block(t, e->thread, value, e->order, out, size))) *out = 0;
 }
 
 // ---- choosing what to tell ----
@@ -181,6 +186,8 @@ static step_t *tell_access(telling_t *t, const entry_t *e) {
   step_t *s = tell(t, e->order, step);
   if (!s) return NULL;
   name_memory(t, e, s->memory, sizeof s->memory);
+  name_target(t, e, s->value, s->target, sizeof s->target);
+  if (s->old != s->value) name_target(t, e, s->old, s->old_target, sizeof s->old_target);
   s->stack = name_stack(t->n, e->thread, e->access.pc, e->back, e->depth);
   const block_t *b = heap_find(&t->w->heap, process_of(t, e->thread), e->access.va, e->order);
   s->after_free = b && b->freed < e->order && !e->by_allocator;

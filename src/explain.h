@@ -22,6 +22,7 @@ typedef struct {
   uint8_t size;
   uint64_t address, value, old;
   char memory[96];         // name of the memory
+  char target[96], old_target[96];  // what the value points to, empty if it is no address
   bool after_free;         // the block was no longer the thread's to use
   trace_t stack;
   bool differs;            // a run that passes reads `expected` here, written by `writer`

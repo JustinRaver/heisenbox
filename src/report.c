@@ -63,16 +63,17 @@ static void script_text(const script_t *s, char *out, size_t size) {
   snprintf(out, size, "%s:%d %s", base_name(s->file), s->line, s->function);
 }
 
-static void value_text(uint64_t v, uint8_t size, char *out, size_t room) {
+static void value_text(uint64_t v, uint8_t size, const char *target, char *out, size_t room) {
   int64_t s = size == 8 ? (int64_t)v : size == 4 ? (int32_t)v : size == 2 ? (int16_t)v : (int8_t)v;
-  if (s >= -9999999 && s <= 99999999) snprintf(out, room, "%lld", (long long)s);
+  if (*target) snprintf(out, room, "0x%llx <%s>", (unsigned long long)v, target);
+  else if (s >= -9999999 && s <= 99999999) snprintf(out, room, "%lld", (long long)s);
   else snprintf(out, room, "0x%llx", (unsigned long long)(size == 8 ? v : v & 0xffffffff));
 }
 
 static void access_text(const step_t *s, char *out, size_t size) {
-  char value[32], old[32];
-  value_text(s->value, s->size, value, sizeof value);
-  value_text(s->old, s->size, old, sizeof old);
+  char value[120], old[120];
+  value_text(s->value, s->size, s->target, value, sizeof value);
+  value_text(s->old, s->size, s->old_target, old, sizeof old);
   const char *late = s->after_free ? ", which is freed already" : "";
   if (s->access == ACCESS_READ || s->access == ACCESS_ATOMIC_READ) snprintf(out, size, "reads %s = %s%s", s->memory, value, late);
   else snprintf(out, size, "writes %s = %s (was %s)%s", s->memory, value, old, late);
@@ -167,10 +168,16 @@ static void put_place(layout_t *l, const story_t *s, const step_t *step) {
   put(l, s, step->thread, dim(l->color), line);
 }
 
+static void expected_text(const step_t *step, char *out, size_t size) {
+  char value[32];
+  value_text(step->expected, step->size, "", value, sizeof value);
+  snprintf(out, size, "a run that passes reads %s here", value);
+}
+
 static void put_difference(layout_t *l, const story_t *s, const step_t *step) {
-  char value[32], place[256], line[400];
-  value_text(step->expected, step->size, value, sizeof value);
-  snprintf(line, sizeof line, "  a run that passes reads %s here", value);
+  char text[100], place[256], line[400];
+  expected_text(step, text, sizeof text);
+  snprintf(line, sizeof line, "  %s", text);
   put(l, s, step->thread, bold(l->color), line);
   if (step->writer == NOBODY) return;
   place_text(&step->writer_stack, place, sizeof place);
@@ -401,10 +408,15 @@ void story_print_json(const story_t *s, FILE *out) {
       json_string(out, t->memory);
       fprintf(out, ",\"address\":%llu,\"size\":%u,\"value\":%llu,\"old\":%llu,\"after_free\":%s", (unsigned long long)t->address, t->size,
               (unsigned long long)t->value, (unsigned long long)t->old, t->after_free ? "true" : "false");
+      if (*t->target) fprintf(out, ",\"points_to\":"), json_string(out, t->target);
+      if (*t->old_target) fprintf(out, ",\"old_pointed_to\":"), json_string(out, t->old_target);
       if (t->differs) {
         fprintf(out, ",\"expected\":{\"value\":%llu,\"written_by\":%u,\"stack\":", (unsigned long long)t->expected,
                 t->writer == NOBODY ? 0 : s->actors[t->writer].number);
         json_stack(out, &t->writer_stack);
+        expected_text(t, text, sizeof text);
+        fprintf(out, ",\"text\":");
+        json_string(out, text);
         if (t->writer != NOBODY) json_place(out, "place", &t->writer_stack, NULL);
         fprintf(out, "}");
       }
