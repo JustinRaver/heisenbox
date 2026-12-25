@@ -485,6 +485,48 @@ def no_python_no_script(box):
 
 
 @test
+def assert_that_is_not_there(box):
+    # zig is not at hand here: a program of GCC gets the names that zig's compiler and linker leave.
+    program = (box.folder / 'queue').read_bytes()
+    names = re.search(rb'GCC: \([^\0]*\0', program)[0]
+
+    def says(comment, ending=b''):
+        assert len(comment) <= len(names), comment
+        (box.folder / 'other').write_bytes(program.replace(names, comment.ljust(len(names), b'\0')) + ending)
+        (box.folder / 'other').chmod(0o755)
+        result = box.call('test', '--schedules', 20, './other')
+        equal(result.returncode, 0)
+        line = 'The program contains no assert(): zig removes them from -O1 on. Compile with -UNDEBUG to keep them.'
+        return line in ' '.join(result.stdout.split())
+
+    zig = b'clang version 22.1.8\0'
+    equal(says(zig), True)
+    equal(says(b'clang version (zig-bootstrap)\0'), True)
+    equal(says(names), False)
+    equal(says(b'clang version 1 (llvm)\0'), False)
+    equal(says(zig + b'rustc 1\0'), False)
+    for ending in (b'\xff Go buildinf:', b'Assertion failed: %s (%s: %s: %d)', b'__assert_fail'):
+        equal((ending, says(zig, ending)), (ending, False))
+
+
+@test
+def a_go_program_gets_processors(box):
+    with open(box.folder / 'counter', 'ab') as program:
+        program.write(b'\xff Go buildinf:')
+
+    def world(*options):
+        box.search('counter', *options)
+        return (box.folder / 'counter.world').read_bytes()
+
+    by_itself = world()
+    assert b'env=HEISENBOX=1\0env=GOMAXPROCS=4\0dir=' in by_itself
+    equal(world('--env', 'GOMAXPROCS=4') == by_itself, True)
+    chosen = world('--env', 'GOMAXPROCS=2')
+    equal((b'env=GOMAXPROCS=2\0' in chosen, b'GOMAXPROCS=4' in chosen), (True, False))
+    assert b'env=HEISENBOX=1\0env=GOMAXPROCS=4\0env=A=b\0' in world('--env', 'A=b')
+
+
+@test
 def time_is_over_before_the_search(box):
     box.refuses('test', '--time', 0.001, './queue', because='the time was over after the default order')
     result = box.call('test', '--time', 0.001, '--schedules', 1, './queue')

@@ -42,7 +42,7 @@ static const char USAGE[] =
     "  --root PATH           file system from a directory or a tar file\n"
     "  --add PATH[:TARGET]   put a file or directory into the box, at /box/NAME or at TARGET\n"
     "  --setup COMMAND       run this shell command once before the tests start\n"
-    "  --env NAME=VALUE      set a variable\n"
+    "  --env NAME=VALUE      set a variable (a Go program of this computer gets GOMAXPROCS=4)\n"
     "  --dir PATH            working directory\n"
     "  --user NAME           user to run as\n"
     "  --memory MB           memory of the box, besides what its files take (512)\n"
@@ -91,6 +91,7 @@ typedef struct {
   uint64_t memory, schedules, seed;
   double time, timeout, pause;
   bool timeout_given;
+  bool is_go, lacks_assert;  // of a program that is a file of this computer
   int workers;
   bool json, verbose;
   char **command;
@@ -363,6 +364,58 @@ static void check_program(const char *path, bool has_system) {
   fclose(f);
 }
 
+// The names that compilers and linkers leave in a program.
+static text_t compiler_names(const text_t *elf) {
+  text_t names = {0};
+  const uint8_t *data = (const uint8_t *)elf->data;
+  uint64_t table = 0, strings = 0;
+  uint16_t entry = 0, count = 0, strings_index = 0;
+  if (elf->len < 64 || memcmp(data, "\177ELF", 4)) return names;
+  memcpy(&table, data + 40, 8), memcpy(&entry, data + 58, 2), memcpy(&count, data + 60, 2), memcpy(&strings_index, data + 62, 2);
+  if (entry < 64 || table > elf->len || (uint64_t)count * entry > elf->len - table || strings_index >= count) return names;
+  memcpy(&strings, data + table + (uint64_t)strings_index * entry + 24, 8);
+  for (uint16_t i = 0; i < count; i++) {
+    const uint8_t *header = data + table + (uint64_t)i * entry;
+    uint32_t name;
+    uint64_t at, size;
+    memcpy(&name, header, 4), memcpy(&at, header + 24, 8), memcpy(&size, header + 32, 8);
+    if (strings > elf->len || name > elf->len - strings || elf->len - strings - name < sizeof ".comment") continue;
+    if (memcmp(data + strings + name, ".comment", sizeof ".comment") || at > elf->len || size > elf->len - at) continue;
+    text_append(&names, elf->data + at, size);
+  }
+  return names;
+}
+
+// zig's clang gives no vendor or repository after its version, older releases name the one of zig.
+static bool built_by_zig(const text_t *elf) {
+  text_t names = compiler_names(elf);
+  bool zig = false, rust = false;
+  for (size_t at = 0; at < names.len; at += strlen(names.data + at) + 1) {
+    const char *name = names.data + at;
+    zig |= !strncmp(name, "clang version ", 14) && (!strchr(name, '(') || strstr(name, "zig-bootstrap"));
+    rust |= !strncmp(name, "rustc ", 6);
+  }
+  free(names.data);
+  return zig && !rust;
+}
+
+static bool contains(const text_t *t, const char *part) { return memmem(t->data, t->len, part, strlen(part)) != NULL; }
+
+static void examine_program(options_t *o, const char *path) {
+  text_t program = {0};
+  if (!read_whole_file(path, &program)) fail(EXIT_BROKEN, "cannot read %s", path);
+  o->is_go = contains(&program, "\xff Go buildinf:");
+  // musl's words for a failed assert(), and the function that a dynamically linked program asks for
+  o->lacks_assert = !o->is_go && built_by_zig(&program) && !contains(&program, "Assertion failed: %s (%s: %s: %d)") && !contains(&program, "__assert_fail");
+  free(program.data);
+}
+
+static bool sets_variable(const options_t *o, const char *name) {
+  for (int i = 0; i < o->env_count; i++)
+    if (!strncmp(o->env[i], name, strlen(name)) && o->env[i][strlen(name)] == '=') return true;
+  return false;
+}
+
 static void add_host_file(archive_t *a, const char *argument) {
   char host[4096], guest[4200];
   const char *colon = strrchr(argument, ':');
@@ -389,6 +442,7 @@ static text_t fill_box(options_t *o, char **shown) {
   bool here = !stat(o->command[0], &st);
   if (here && S_ISREG(st.st_mode) && (!has_system || strncmp(o->command[0], "/", 1))) {
     check_program(o->command[0], has_system);
+    examine_program(o, o->command[0]);
     snprintf(program, sizeof program, "/box/%s", base_of(o->command[0]));
     if (!archive_add_host_path(&a, o->command[0], program)) fail(EXIT_BROKEN, "cannot read %s", o->command[0]);
     if (!o->dir) o->dir = "/box";
@@ -398,6 +452,8 @@ static text_t fill_box(options_t *o, char **shown) {
   }
   if (!has_system) add_setting(&config, "env", "PATH=/box:/usr/bin:/bin");
   add_setting(&config, "env", "HEISENBOX=1");
+  // The box has one processor, so Go would run all goroutines on one thread.
+  if (o->is_go && !sets_variable(o, "GOMAXPROCS")) add_setting(&config, "env", "GOMAXPROCS=4");
   for (int i = 0; i < o->env_count; i++) add_setting(&config, "env", o->env[i]);
   add_setting(&config, "dir", o->dir ? o->dir : "/");
   if (o->user) add_setting(&config, "user", o->user);
@@ -624,6 +680,7 @@ static int test(options_t *o) {
            plural(s.singles, "switch", "switches"), plural(s.singles, "was", "were"));
     if (!s.choices && s.different == 1)
       print_wrapped(2, "The program never had two threads that could run at the same time, so there was nothing to rearrange.");
+    if (o->lacks_assert) print_wrapped(2, "The program contains no assert(): zig removes them from -O1 on. Compile with -UNDEBUG to keep them.");
   }
   if (story) story_free(story);
   return found ? EXIT_FOUND : 0;
