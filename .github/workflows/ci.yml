@@ -60,6 +60,31 @@ jobs:
           name: heisenbox-${{ matrix.name }}
           path: heisenbox
 
+  examples:
+    name: the examples, as in the README
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          cache: false
+      - run: |
+          install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
+          cp artifacts/guest/guest.img .
+          python3 -m venv tools && tools/bin/pip install -q ziglang
+          printf '#!/bin/sh\nexec "%s/tools/bin/python" -m ziglang "$@"\n' "$PWD" > tools/bin/zig
+          chmod +x tools/bin/zig
+          PATH="$PWD/tools/bin:$PATH" examples/try.sh programs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: examples
+          path: programs/withdraw-*
+
   sanitizers:
     needs: guest
     runs-on: ubuntu-24.04

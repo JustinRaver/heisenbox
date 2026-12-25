@@ -7,6 +7,7 @@ parser.add_argument('out', type=pathlib.Path, help='the folder given to build.sh
 parser.add_argument('--schedules', type=int, default=10000, help='give up after so many (10000)')
 parser.add_argument('--time', type=float, default=0, help='give up after so many seconds (never)')
 parser.add_argument('--seeds', type=int, default=1, help='repeat each program with so many seeds (1)')
+parser.add_argument('--first-seed', type=int, default=1, help='the first one of them (1)')
 parser.add_argument('--at-once', type=int, default=1, help='programs to test side by side (1)')
 parser.add_argument('--workers', type=int, default=0, help='processes for each of them (one per processor)')
 parser.add_argument('--search', default='guided', help='guided, pct or random (guided)')
@@ -47,7 +48,8 @@ def summary(runs):
 programs = {f'{p.parent.parent.name}/{p.parent.name}': p.parent for p in sorted(options.out.glob('*/*/prog'))}
 programs = {name: folder for name, folder in programs.items() if re.search(options.only, name)}
 with concurrent.futures.ThreadPoolExecutor(options.at_once) as pool:
-    jobs = {name: [pool.submit(test, folder, seed) for seed in range(1, options.seeds + 1)] for name, folder in programs.items()}
+    seeds = range(options.first_seed, options.first_seed + options.seeds)
+    jobs = {name: [pool.submit(test, folder, seed) for seed in seeds] for name, folder in programs.items()}
     results = {}
     for name, runs in jobs.items():
         results[name] = [r.result() for r in runs]

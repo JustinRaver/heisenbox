@@ -1,0 +1,91 @@
+name: Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: The seeds to try, as a JSON list
+        default: '[1, 2, 3, 4, 5]'
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  programs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          docker build -q -t heisenbox-toolchain guest
+          JOBS=4 bench/sctbench/build.sh programs/sctbench
+          bench/sqlite/build.sh programs/sqlite
+          tar -cf programs.tar programs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs
+          path: programs.tar
+
+  sctbench:
+    name: ${{ matrix.search }}, seed ${{ matrix.seed }}
+    needs: [ci, programs]
+    strategy:
+      fail-fast: false
+      matrix:
+        search: [guided, pct, random]
+        seed: ${{ fromJSON(inputs.seeds) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - run: |
+          tar -xf artifacts/programs/programs.tar
+          install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
+          cp artifacts/guest/guest.img .
+          python3 bench/sctbench/run.py programs/sctbench --search ${{ matrix.search }} --first-seed ${{ matrix.seed }} \
+            --json ${{ matrix.search }}-${{ matrix.seed }}.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.search }}-${{ matrix.seed }}
+          path: ${{ matrix.search }}-${{ matrix.seed }}.json
+
+  table:
+    needs: sctbench
+    if: always() && needs.sctbench.result != 'skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+      - run: python3 bench/sctbench/table.py results/*.json --save results.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: table
+          path: results.json
+
+  software:
+    name: real software, seed ${{ matrix.seed }}
+    needs: [ci, programs]
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: ${{ fromJSON(inputs.seeds) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - run: |
+          tar -xf artifacts/programs/programs.tar
+          install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
+          cp artifacts/guest/guest.img .
+          cp artifacts/examples/withdraw-* programs/sqlite/
+          python3 bench/software.py programs/sqlite --first-seed ${{ matrix.seed }} | tee -a "$GITHUB_STEP_SUMMARY"
