@@ -139,6 +139,11 @@ static void test_shapes(symbols_t *s) {
   check_object(s, 0x10208, "hidden", 0, 24);
   check_object(s, 0x1017c, NULL, 0, 0);
 
+  uint64_t address = 0;
+  CHECK(symbols_find_function(s, "sum_table", &address) && address == 0x10182, "sum_table found at %#" PRIx64, address);
+  CHECK(symbols_find_object(s, "table", &address) && address == 0x11008, "table found at %#" PRIx64, address);
+  CHECK(!symbols_find_function(s, "table", &address) && !symbols_find_object(s, "sum", &address), "found %#" PRIx64, address);
+
   check_address(s, 0, true, 0x10000);
   check_address(s, 0x17c, true, 0x1017c);
   check_address(s, 0x277, true, 0x10277);
@@ -146,6 +151,8 @@ static void test_shapes(symbols_t *s) {
   check_address(s, 0x1000, true, 0x11000);
   check_address(s, 0x1007, true, 0x11007);
   check_address(s, 0x1008, false, 0);
+  CHECK(symbols_code_address(s, 0, &address) && address == 0x10000, "code at %#" PRIx64, address);
+  CHECK(!symbols_code_address(s, 0x1000, &address), "data is no code");
 }
 
 static void test_dwarf4(symbols_t *s) {
@@ -943,6 +950,7 @@ static void look_up(const uint8_t *data, size_t size) {
     const char *name;
     if (symbols_object(s, address, &name, &offset, &extent)) touched += strlen(name);
     if (symbols_address(s, next() % (size + 1), &offset)) touched++;
+    if (symbols_code_address(s, next() % (size + 1), &offset)) touched++;
   }
   symbols_close(s);
 }

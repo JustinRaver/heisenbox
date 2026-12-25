@@ -32,6 +32,7 @@ typedef struct {
   const char *path;
   text_t bytes;
   symbols_t *symbols;      // null if it has none, or has not been needed so far
+  char *go_library;        // the folder of Go's own packages when it was compiled, null if it is no Go program
   bool read;
 } file_t;
 

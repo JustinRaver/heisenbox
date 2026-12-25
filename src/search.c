@@ -8,6 +8,8 @@
 #define MOST_LOGGED 4096
 #define MOST_NEWS 1024
 #define FIRST_ONES 4       // schedules that are always kept and profiled, the default order among them
+#define MOSTLY_RANDOM 256  // so many schedules pass before there is much to vary
+#define MOSTLY_SINGLE 512  // among so many, every second one has a single switch, later every fourth
 #define TRACE_COST 8       // a traced instruction takes about as long as so many plain ones
 #define WORK 4000000000ull // instructions in one generation, if it does not reach MOST_JOBS
 
@@ -42,9 +44,16 @@ static void list_unseen(search_t *s) {
     s->unseen = realloc(s->unseen, s->unseen_cap * sizeof *s->unseen);
     if (!s->unseen) abort();
   }
+  const point_t *point = s->b->points.list;
   s->unseen_count = 0;
-  for (uint32_t i = 0; i < s->pair_count; i++)
-    if (s->pairs[i].open && !seen(s, &s->pairs[i])) s->unseen[s->unseen_count++] = i;
+  for (int own = 1; own >= 0; own--) {
+    for (uint32_t i = 0; i < s->pair_count; i++) {
+      const struct pair *p = &s->pairs[i];
+      bool is_own = point[p->point].rank == OWN_POINT && point[p->until].rank == OWN_POINT;
+      if (p->open && is_own == own && !seen(s, p)) s->unseen[s->unseen_count++] = i;
+    }
+    if (own) s->unseen_own = s->unseen_count;
+  }
 }
 
 static void hits_resize(hits_t *h, uint32_t points) {
@@ -64,15 +73,15 @@ static void hits_raise(hits_t *h, const uint16_t *total, const uint16_t *contest
   }
 }
 
-// To be called when there are new ones.
+// To be called when there are new ones, or other ranks.
 static void count_singles(search_t *s) {
-  s->singles = s->highest = 0;
+  s->singles = 0;
+  memset(s->single, 0, sizeof s->single);
   for (uint32_t i = 0; i < s->in_order.points; i++) {
+    uint32_t *highest = &s->single[s->b->points.list[i].rank].highest;
     s->singles += (uint64_t)s->in_order.contested[i] * s->kinds + (s->pauses ? s->in_order.total[i] : 0);
-    if (s->in_order.total[i] > s->highest) s->highest = s->in_order.total[i];
+    if (s->in_order.total[i] > *highest) *highest = s->in_order.total[i];
   }
-  s->level = s->cursor = 0;
-  s->open_done = false;
 }
 
 // The set of points has grown. One plain run in the default order installs the new ones and
@@ -80,15 +89,12 @@ static void count_singles(search_t *s) {
 static void use_points(search_t *s) {
   box_t *b = s->b;
   schedule_t *schedule = &b->m->schedule;
-  uint32_t count = b->points.count, before = s->in_order.points;
+  uint32_t count = b->points.count;
   schedule_use_points(schedule, &b->points);
   cpu_flush_code(&b->m->cpu);
   box_run(b, &(plan_t){0});
   hits_resize(&s->in_order, count);
   hits_resize(&s->most, count);
-  s->open = realloc(s->open, count * sizeof *s->open + 1);
-  if (!s->open) abort();
-  for (uint32_t i = before; i < count; i++) s->open[i] = false;
   for (uint32_t i = 0; i < count; i++) {
     s->in_order.total[i] = clip(schedule->totals[i]);
     s->in_order.contested[i] = clip(schedule->contested[i]);
@@ -123,20 +129,22 @@ static void learn_timers(search_t *s, const uint64_t *timers) {
 static bool profile_job(box_t *b, void *context, uint64_t job) {
   struct {
     const plan_t *plans;
+    files_t *files;
     profile_t *results;
   } *c = context;
-  profile_run(b, &c->plans[job], &c->results[job]);
+  profile_run(b, &c->plans[job], c->files, &c->results[job]);
   return false;
 }
 
 static void profile(search_t *s, const plan_t *plans, uint32_t count) {
   profile_t *results = shared_memory(count * sizeof *results);
-  box_run_jobs(s->b, count, profile_job, &(struct { const plan_t *plans; profile_t *results; }){plans, results});
-  uint32_t before = s->b->points.count;
+  box_run_jobs(s->b, count, profile_job, &(struct { const plan_t *plans; files_t *files; profile_t *results; }){plans, &s->files, results});
+  points_t *points = &s->b->points;
+  uint32_t before = points->count;
   static uint32_t number[MOST_FOUND_POINTS];
   for (uint32_t i = 0; i < count; i++) {
     const profile_t *p = &results[i];
-    for (uint32_t k = 0; k < p->point_count; k++) number[k] = points_add(&s->b->points, p->points[k].page, p->points[k].slot);
+    for (uint32_t k = 0; k < p->point_count; k++) number[k] = points_add(points, p->points[k].page, p->points[k].slot);
     for (uint32_t k = 0; k < p->pair_count; k++) {
       uint32_t first = number[p->pairs[k].first], second = number[p->pairs[k].second];
       add_pair(s, (struct pair){.point = first, .until = second, .next = p->pairs[k].second_by, .open = p->pairs[k].open});
@@ -145,14 +153,18 @@ static void profile(search_t *s, const plan_t *plans, uint32_t count) {
   }
   for (uint32_t i = 0; i < count; i++)
     for (uint32_t k = 0; k < results[i].thread_count; k++) add_kind(s, results[i].threads[k].name, results[i].threads[k].kind);
-  if (s->b->points.count > before || !before) use_points(s);
+  if (points->count > before || !before) use_points(s);
+  bool changed = false;
   for (uint32_t i = 0; i < count; i++)
     for (uint32_t k = 0; k < results[i].point_count; k++) {
-      uint32_t point = points_add(&s->b->points, results[i].points[k].page, results[i].points[k].slot);
+      uint32_t number = points_add(points, results[i].points[k].page, results[i].points[k].slot);
       uint16_t hits = clip(results[i].points[k].hits);
-      if (hits > s->most.total[point]) s->most.total[point] = hits;
-      s->open[point] |= results[i].points[k].open;
+      if (hits > s->most.total[number]) s->most.total[number] = hits;
+      point_t *point = &points->list[number];
+      point->own |= results[i].points[k].own;
+      if (results[i].points[k].rank < point->rank) point->rank = results[i].points[k].rank, changed = true;
     }
+  if (changed) count_singles(s);
   munmap(results, count * sizeof *results);
 }
 
@@ -177,11 +189,11 @@ static bool make_single(const search_t *s, uint32_t point, uint32_t hit, uint32_
 
 uint64_t list_singles(const search_t *s, single_t *list, uint64_t most) {
   uint64_t count = 0;
-  for (int open = 1; open >= 0; open--)
-    for (uint32_t hit = 1; hit <= s->highest; hit++)
+  for (enum rank rank = 0; rank < RANKS; rank++)
+    for (uint32_t hit = 1; hit <= s->single[rank].highest; hit++)
       for (uint32_t v = 0; v < variants(s); v++)
         for (uint32_t i = 0; i < s->in_order.points && count < most; i++)
-          if (s->open[i] == open && make_single(s, i, hit, v, &list[count])) count++;
+          if (s->b->points.list[i].rank == rank && make_single(s, i, hit, v, &list[count])) count++;
   return count;
 }
 
@@ -189,19 +201,23 @@ static uint64_t single_key(single_t single) {
   return mix(mix(single.point, single.hit), single.pause ? 64 - (uint64_t)__builtin_clzll(single.pause) : (uint64_t)single.next << 32);
 }
 
+static bool next_of_rank(search_t *s, enum rank rank, single_t *single) {
+  uint32_t *level = &s->single[rank].level, *i = &s->single[rank].cursor;
+  for (; *level < s->single[rank].highest * variants(s); ++*level, *i = 0)
+    for (; *i < s->in_order.points; ++*i)
+      if (s->b->points.list[*i].rank == rank && make_single(s, *i, *level / variants(s) + 1, *level % variants(s), single) &&
+          !(*map_put(&s->tried, single_key(*single)))++) return true;
+  return false;
+}
+
+// Most faults are in the user's own code, but a loop there must not crowd out all other places.
+static enum rank rank_in_turn(uint64_t turn) { return turn % 8 < 6 ? OWN_POINT : turn % 8 == 6 ? OPEN_POINT : OTHER_POINT; }
+
 static bool next_single(search_t *s, single_t *single) {
-  while (s->tried.used < s->singles) {
-    for (; s->cursor < s->in_order.points; s->cursor++) {
-      uint32_t i = s->cursor;
-      if (s->open[i] == s->open_done || !make_single(s, i, s->level / variants(s) + 1, s->level % variants(s), single)) continue;
-      if (!(*map_put(&s->tried, single_key(*single)))++) return true;
-    }
-    s->cursor = 0;
-    if (++s->level < s->highest * variants(s)) continue;
-    if (s->open_done) return false;
-    s->open_done = true;
-    s->level = 0;
-  }
+  if (s->tried.used == s->singles) return false;
+  if (next_of_rank(s, rank_in_turn(s->tried.used), single)) return true;
+  for (enum rank rank = 0; rank < RANKS; rank++)
+    if (next_of_rank(s, rank, single)) return true;
   return false;
 }
 
@@ -216,22 +232,22 @@ typedef struct {
 } trial_t;
 
 // Draws one of the times at which a thread met a point: half by place and half by time, since
-// what happens only once would otherwise drown in the loops around it. Mostly an open point:
-// where a lock guards the memory, a switch at the lock does as well.
+// what happens only once would otherwise drown in the loops around it. Where a lock guards the
+// memory, a switch at the lock does as well.
 static uint32_t draw_point(const search_t *s, const uint16_t *hits, uint32_t points, uint64_t *state) {
-  uint64_t by_place = draw(state, 2), only_open = draw(state, 4);
-  for (;;) {
+  const point_t *point = s->b->points.list;
+  uint64_t by_place = draw(state, 2);
+  for (enum rank rank = rank_in_turn(draw(state, 8)); rank < RANKS; rank++) {
     uint64_t sum = 0;
     for (uint32_t i = 0; i < points; i++)
-      if (s->open[i] || !only_open) sum += by_place ? hits[i] != 0 : hits[i];
-    if (!sum && !only_open) return (uint32_t)draw(state, points);
-    only_open = sum ? only_open : 0;
+      if (point[i].rank <= rank) sum += by_place ? hits[i] != 0 : hits[i];
     for (uint64_t i = 0, at = sum ? draw(state, sum) : 0; sum; i++) {
-      uint64_t weight = !s->open[i] && only_open ? 0 : by_place ? hits[i] != 0 : hits[i];
+      uint64_t weight = point[i].rank > rank ? 0 : by_place ? hits[i] != 0 : hits[i];
       if (at < weight) return (uint32_t)i;
       at -= weight;
     }
   }
+  return (uint32_t)draw(state, points);
 }
 
 static uint64_t draw_hit(uint64_t hits, uint64_t *state) {
@@ -293,17 +309,28 @@ static void add_uniform_alarms(const hits_t *hits, plan_t *plan, uint64_t *state
 // Every thread gets a priority and the highest one runs, except where an alarm puts it behind
 // all others ("A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs",
 // Burckhardt et al., 2010). Some switch at random instead, most of them at the beginning,
-// because many faults need no more than that.
+// because many faults need no more than that. A few lines of the user's own need many switches
+// close together, which would be hopeless among all the points of the libraries.
 static void random_plan(const search_t *s, const hits_t *hits, uint64_t choices, uint32_t aim, plan_t *plan, uint64_t *state) {
-  if (s->strategy == SEARCH_RANDOM || (s->strategy == SEARCH_GUIDED && draw(state, s->done < 64 ? 2 : 8) == 0)) {
+  if (s->strategy == SEARCH_RANDOM || (s->strategy == SEARCH_GUIDED && draw(state, s->done < MOSTLY_RANDOM ? 2 : 4) == 0)) {
+    bool only_own = s->strategy == SEARCH_GUIDED && draw(state, 4);
     plan->rule = RULE_WALK;
-    plan->walk = 1u << (1 + draw(state, 9));
+    plan->walk_rank = only_own ? OWN_POINT : OTHER_POINT;
+    plan->walk = 1u << (only_own ? draw(state, 5) : 1 + draw(state, 9));
     if (s->strategy == SEARCH_GUIDED && s->pauses && draw(state, 2)) plan->pause = s->pause[draw(state, s->pauses)];
     return;
   }
   plan->rule = RULE_PRIORITY;
   if (s->strategy == SEARCH_GUIDED) add_alarms(s, hits, choices, aim, plan, state);
   else add_uniform_alarms(hits, plan, state);
+}
+
+plan_t few_switches(const search_t *s, uint64_t number) {
+  uint64_t state = mix(s->seed, UINT64_MAX - number);
+  uint32_t aim = s->pair_count && draw(&state, 2) ? (uint32_t)draw(&state, s->pair_count) : NOBODY;
+  plan_t plan = {.seed = mix(state, 1) | 1, .rule = RULE_PRIORITY};
+  if (s->b->points.count) add_alarms(s, &s->most, s->choices, aim, &plan, &state);
+  return plan;
 }
 
 static void vary_plan(const search_t *s, const kept_t *kept, uint32_t aim, plan_t *plan, uint64_t *state) {
@@ -469,7 +496,8 @@ static uint32_t pick_aim(search_t *s, const hits_t *hits, uint64_t *state) {
   if (!s->pair_count || draw(state, 2)) return NOBODY;
   for (int i = 0; i < 64; i++) {
     bool any = !s->unseen_count || i >= 48;
-    uint32_t other = any ? (uint32_t)draw(state, s->pair_count) : s->unseen[draw(state, s->unseen_count)];
+    uint32_t unseen = i % 2 && s->unseen_own ? s->unseen_own : s->unseen_count;
+    uint32_t other = any ? (uint32_t)draw(state, s->pair_count) : s->unseen[draw(state, unseen)];
     const struct pair *p = &s->pairs[other];
     if (p->point >= hits->points || !hits->contested[p->point]) continue;
     if (best == NOBODY || p->tries < s->pairs[best].tries) best = other;
@@ -493,11 +521,11 @@ static uint64_t fill_generation(search_t *s, generation_t *g, uint64_t most) {
     *t = (trial_t){.kind = TRY_RANDOM, .number = number, .aim = NOBODY};
     if (number < FIRST_ONES) t->kind = TRY_FIRST;
     if (number < FIRST_ONES || s->strategy != SEARCH_GUIDED) continue;
-    if (number % 4 == 1 && next_single(s, &t->single)) {
+    if (number % (number < MOSTLY_SINGLE ? 2 : 4) == 1 && next_single(s, &t->single)) {
       t->kind = TRY_SINGLE;
       continue;
     }
-    if (number % 4 != 3) t->kind = TRY_VARIATION, t->kept = pick_kept(s, &state);
+    if (number % 4 == 2 || (number % 4 != 3 && number > MOSTLY_RANDOM)) t->kind = TRY_VARIATION, t->kept = pick_kept(s, &state);
     t->aim = pick_aim(s, t->kind == TRY_VARIATION ? &s->kept[t->kept].hits : &s->most, &state);
   }
   return size;
@@ -538,7 +566,9 @@ static bool run_generation(search_t *s, uint64_t most, failure_t *failure) {
 void search_init(search_t *s, box_t *b, enum strategy strategy, uint64_t longest_pause, uint64_t seed) {
   *s = (search_t){.b = b, .strategy = strategy, .longest_pause = longest_pause, .seed = seed, .seen = calloc(COVER_SIZE, 1)};
   if (!s->seen) abort();
-  box_skip_start(b);
+  uint64_t choice = box_first_choice(b);
+  files_read(&s->files, b);  // the box can send files only as long as its runs begin at the start
+  box_skip_to(b, choice);
   coverage_init(&s->coverage, &s->code);
 }
 

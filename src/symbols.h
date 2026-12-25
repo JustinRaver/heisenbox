@@ -28,6 +28,10 @@ void symbols_close(symbols_t *s);
 // segment holds it.
 bool symbols_address(const symbols_t *s, uint64_t file_offset, uint64_t *address);
 
+// The same for the start of a mapping that holds code. It is the start of a page, and linkers let segments share
+// one, so what is there in the file may belong to the segment before. False if no code is mapped from there.
+bool symbols_code_address(const symbols_t *s, uint64_t file_offset, uint64_t *address);
+
 // Function, source file and line of an instruction. False if nothing at all is known.
 bool symbols_place(const symbols_t *s, uint64_t address, place_t *out);
 
@@ -39,7 +43,8 @@ uint32_t symbols_frames(symbols_t *s, uint64_t address, place_t *out, uint32_t m
 // The data object that contains the address. False if none does.
 bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uint64_t *offset, uint64_t *size);
 
-// The address of the data object with this name. False if there is none.
+// The address of the data object, or function, with this name. False if there is none.
 bool symbols_find_object(const symbols_t *s, const char *name, uint64_t *address);
+bool symbols_find_function(const symbols_t *s, const char *name, uint64_t *address);
 
 #endif

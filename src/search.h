@@ -2,14 +2,15 @@
 //
 // Schedule 0 is the default order. After it come three kinds in turn: the default order with a
 // single forced switch; random ones; and variations of kept ones, where a schedule is kept if
-// threads met in it as they never did before, or if it led to new code. They are tried in
-// generations. Each generation depends only on those before it, so the result does not depend
-// on the number of workers.
+// threads met in it as they never did before, or if it led to new code. Most switches are placed
+// in the user's own code. They are tried in generations. Each generation depends only on those
+// before it, so the result does not depend on the number of workers.
 #ifndef HEISENBOX_SEARCH_H
 #define HEISENBOX_SEARCH_H
 
 #include "box.h"
 #include "coverage.h"
+#include "names.h"
 
 #define MOST_KINDS 8
 #define MOST_PAUSES 6
@@ -42,15 +43,15 @@ typedef struct {
   uint64_t done;          // schedules tried so far, which is also the number of the next one
   uint64_t instructions, profile_cost;
 
-  bool *open;             // by point: the profile found it open
+  files_t files;          // the programs of the test, which tell what is the user's own code
   struct pair {           // a thread waits at `point` until another has passed `until`
     uint32_t point, until, next, tries;
     bool open;
   } *pairs;
   uint32_t pair_count, pair_cap;
   map_t pair_index;
-  uint32_t *unseen;       // open pairs that have not met like this in any run
-  uint32_t unseen_count, unseen_cap;
+  uint32_t *unseen;       // open pairs that have not met like this in any run, those of own points first
+  uint32_t unseen_count, unseen_own, unseen_cap;
 
   uint64_t choices;       // in the default order
   hits_t in_order;        // the same
@@ -60,8 +61,9 @@ typedef struct {
   uint32_t pauses;
   map_t tried;            // the single switches that have been tried
   uint64_t singles;       // how many there are
-  uint32_t level, cursor, highest;
-  bool open_done;         // the single switches at open points have all been tried
+  struct {
+    uint32_t level, cursor, highest;
+  } single[RANKS];        // the next one at points of this rank, and how often one of them is met at most
 
   hits_t most;            // the highest numbers of all kept runs
   kept_t *kept;
@@ -86,6 +88,9 @@ void search_init(search_t *s, box_t *b, enum strategy strategy, uint64_t longest
 // Tries the next generation, at most so many schedules. Returns true if one of them fails;
 // of several it reports the one with the lowest number.
 bool search_step(search_t *s, uint64_t most, failure_t *failure);
+
+// A random schedule in which threads take turns only where they have to, and at a few forced switches.
+plan_t few_switches(const search_t *s, uint64_t number);
 
 // Shortens a failing schedule until every departure in it is needed.
 void shrink(const search_t *s, failure_t *failure);

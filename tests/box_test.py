@@ -119,6 +119,20 @@ def library_with_debug_information(box):
 
 
 @test
+def code_and_data_in_one_page_of_the_file(box):
+    steps = box.search('packed')['failure']['steps']
+    equal({s['memory'] for s in steps if s['step'] == 'access'}, {'balance'})
+
+
+@test
+def library_of_go(box):
+    box.search('golang')
+    shown = box.call('replay', box.folder / 'golang.world').stdout
+    for line in ('shop.go:11 customer, in library_get', 'shop.go:12 customer, in library_set'):
+        assert line in shown, f'{line!r} is missing in\n{shown}'
+
+
+@test
 def lost_wakeup(box):
     failure = box.search('wakeup')['failure']
     equal(failure['outcome'], 'hangs: every thread waits')
@@ -199,9 +213,15 @@ def another_block_at_the_same_address(box):
 
 @test
 def threads_that_have_not_begun(box):
-    for program in ('sleep', 'timeout'):
-        stop = next(s for s in box.search(program)['failure']['steps'] if s['step'] == 'stop')
-        assert re.fullmatch(r'is stopped for \d+ ms before it begins', stop['text']) and 'place' not in stop, stop
+    stop = next(s for s in box.search('timeout')['failure']['steps'] if s['step'] == 'stop')
+    assert re.fullmatch(r'is stopped for \d+ ms before it begins', stop['text']) and 'place' not in stop, stop
+
+
+@test
+def own_code_first(box):
+    # A stop at any place before this line would lead to the same failure, also one inside of the C library.
+    stop = next(s for s in box.search('sleep')['failure']['steps'] if s['step'] == 'stop')
+    equal(stop['place'], 'sleep.c:11 compute')
 
 
 @test

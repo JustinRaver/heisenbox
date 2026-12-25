@@ -9,14 +9,17 @@
 #define LEAST_ATTEMPTS 300         // the same, for failures that take long
 #define LONG 200                   // departures. It takes many attempts to leave out most of them.
 #define BATCH 256                  // attempts, between two looks at what they have cost
+#define SHORTEST 1000ull           // nanoseconds that a departure may take if it has to take time at all
 #define NOT_FOUND UINT64_MAX
 
 typedef struct {
   const outcome_t *target;
   const departures_t *all;
-  enum { WHOLE, WITHOUT_PART, ONLY_ONE, ONLY_TWO, OTHER_WAY, SINGLE_SWITCH } what;
+  enum { WITHOUT_PART, ONLY_ONE, ONLY_TWO, OTHER_WAY, SINGLE_SWITCH, FEW_SWITCHES, SHORTER_DELAY } what;
   uint64_t parts, from;    // the list is cut into so many parts; the first one to leave out
+  uint32_t delayed;        // the departure whose delay is to be shorter
   const single_t *singles;
+  const search_t *search;
   uint32_t name[MOST_NAMES], names;  // of the threads
   uint64_t before;         // jobs of earlier batches
   uint64_t *cost;          // instructions that each job of this batch has taken, in shared memory; or null
@@ -34,6 +37,13 @@ static other_way_t other_way(const attempt_t *a, uint64_t job) {
                        .next = a->name[job / n / n / n]};
 }
 
+// None at all comes first, then one that is always twice as long.
+static uint64_t shorter_delay(uint64_t job) { return job ? SHORTEST << (job - 1) : 0; }
+
+static plan_t other_schedule(const attempt_t *a, uint64_t job) {
+  return a->what == SINGLE_SWITCH ? single_plan(a->singles[job]) : few_switches(a->search, job);
+}
+
 static bool try_smaller(box_t *b, void *context, uint64_t job) {
   static departure_t *list;
   const attempt_t *a = context;
@@ -44,8 +54,9 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
   uint32_t n = a->all->count, count = 0;
   list = realloc(list, n * sizeof *list + 1);
   if (!list) abort();
-  if (a->what == WHOLE) {
+  if (a->what == SHORTER_DELAY) {
     memcpy(list, all, n * sizeof *list);
+    list[a->delayed].delay = shorter_delay(job);
     count = n;
   } else if (a->what == WITHOUT_PART) {
     uint64_t part = (a->from + job) % a->parts, from = part * n / a->parts, to = (part + 1) * n / a->parts;
@@ -69,7 +80,8 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
       count++;
     }
   }
-  plan_t plan = a->what == SINGLE_SWITCH ? single_plan(a->singles[job]) : (plan_t){.list = list, .count = count};
+  bool is_other = a->what == SINGLE_SWITCH || a->what == FEW_SWITCHES;
+  plan_t plan = is_other ? other_schedule(a, job) : (plan_t){.list = list, .count = count};
   outcome_t outcome = box_run(b, &plan);
   if (cost) *cost = outcome.instructions - b->skipped;
   return outcome_same(a->target, &outcome);
@@ -83,17 +95,20 @@ typedef struct {
   uint64_t *cost;
 } effort_t;
 
-// Returns the lowest job that fails like the target. Spends no more than a part of the effort.
+// Returns the lowest job that fails like the target. Spends about a part of the effort at most.
 static uint64_t try_jobs(effort_t *e, uint64_t jobs, attempt_t *a, uint64_t part) {
-  uint64_t may_spend = e->left / part;
+  uint64_t may_spend = e->left / part, usual = e->each, batch;
   a->cost = e->cost;
-  for (a->before = 0; a->before < jobs && may_spend; a->before += BATCH) {
-    uint64_t batch = jobs - a->before < BATCH ? jobs - a->before : BATCH, found = box_run_jobs(e->b, batch, try_smaller, a);
-    for (uint64_t i = 0; i < batch && i <= found; i++) {
-      uint64_t cost = e->cost[i] < may_spend ? e->cost[i] : may_spend;
-      may_spend -= cost;
-      e->left -= cost;
-    }
+  for (a->before = 0; a->before < jobs && may_spend; a->before += batch) {
+    batch = may_spend / usual + 1;
+    if (batch > BATCH) batch = BATCH;
+    if (batch > jobs - a->before) batch = jobs - a->before;
+    uint64_t found = box_run_jobs(e->b, batch, try_smaller, a), spent = 0;
+    for (uint64_t i = 0; i < batch && i <= found; i++) spent += e->cost[i];
+    usual = spent / batch + 1;
+    if (spent > may_spend) spent = may_spend;
+    may_spend -= spent;
+    e->left -= spent;
     if (found < batch) return a->before + found;
   }
   return NOT_FOUND;
@@ -108,7 +123,7 @@ static void remove_range(departures_t *d, uint32_t from, uint32_t to) {
 // success it goes on with the next part. The earlier ones have their turn again after the last.
 static void leave_out(effort_t *e, const outcome_t *target, departures_t *d) {
   attempt_t a = {.target = target, .all = d, .what = WITHOUT_PART};
-  for (a.parts = 1; d->count;) {
+  for (a.parts = 1; d->count && e->left;) {
     if (a.parts > d->count) a.parts = d->count;
     uint64_t found = try_jobs(e, a.parts, &a, 1);
     if (found != NOT_FOUND) {
@@ -154,17 +169,28 @@ static bool one_is_enough(effort_t *e, const outcome_t *target, departures_t *d)
   return true;
 }
 
+static bool try_others(effort_t *e, uint64_t jobs, attempt_t *a, departures_t *d) {
+  uint64_t found = try_jobs(e, jobs, a, d->count > LONG ? 4 : 1);
+  if (found == NOT_FOUND) return false;
+  outcome_t outcome;
+  plan_t plan = other_schedule(a, found);
+  free(d->list);
+  *d = box_record(e->b, &plan, &outcome);
+  return true;
+}
+
 // Another schedule may need fewer departures: the default order with one forced switch.
 static bool one_switch_is_enough(effort_t *e, const search_t *s, const outcome_t *target, departures_t *d) {
   static single_t singles[MOST_JOBS];
   attempt_t a = {.target = target, .all = d, .what = SINGLE_SWITCH, .singles = singles};
-  uint64_t found = try_jobs(e, list_singles(s, singles, MOST_JOBS), &a, d->count > LONG ? 4 : 1);
-  if (found == NOT_FOUND) return false;
-  outcome_t outcome;
-  plan_t plan = single_plan(singles[found]);
-  free(d->list);
-  *d = box_record(e->b, &plan, &outcome);
-  return true;
+  return try_others(e, list_singles(s, singles, MOST_JOBS), &a, d);
+}
+
+// Among thousands of departures nearly every one can matter, because each one changes how far the
+// threads get until the next. But most failures do not need so many.
+static void look_for_few(effort_t *e, const search_t *s, const outcome_t *target, departures_t *d) {
+  attempt_t a = {.target = target, .all = d, .what = FEW_SWITCHES, .search = s};
+  try_others(e, MOST_JOBS, &a, d);
 }
 
 // Every departure is needed now, but two others of the full list may be enough.
@@ -182,16 +208,13 @@ static void look_for_two(effort_t *e, const outcome_t *target, const departures_
   }
 }
 
-// No delay, or else the shortest one that is long enough, up to a factor of two.
-static void shorten_delays(box_t *b, const outcome_t *target, departures_t *d) {
-  attempt_t a = {.target = target, .all = d, .what = WHOLE};
-  for (uint32_t i = 0; i < d->count; i++) {
-    uint64_t *delay = &d->list[i].delay, enough = *delay;
-    if (!enough) continue;
-    *delay = 0;
-    if (box_run_jobs(b, 1, try_smaller, &a) == 0) continue;
-    for (*delay = enough / 2; *delay > 1000 && box_run_jobs(b, 1, try_smaller, &a) == 0; *delay = enough / 2) enough = *delay;
-    *delay = enough;
+static void shorten_delays(effort_t *e, const outcome_t *target, departures_t *d) {
+  attempt_t a = {.target = target, .all = d, .what = SHORTER_DELAY};
+  for (; a.delayed < d->count; a.delayed++) {
+    uint64_t *delay = &d->list[a.delayed].delay, jobs = 0;
+    while (shorter_delay(jobs) < *delay) jobs++;
+    uint64_t found = try_jobs(e, jobs, &a, 1);
+    if (found != NOT_FOUND) *delay = shorter_delay(found);
   }
 }
 
@@ -211,12 +234,14 @@ static departures_t shortest(const search_t *s, const outcome_t *target, const d
   if (e.left < LEAST_ATTEMPTS * e.each) e.left = LEAST_ATTEMPTS * e.each;
   bool is_long = d.count > LONG;
   if (!one_is_enough(&e, target, &d) && !(is_long && one_switch_is_enough(&e, s, target, &d))) {
+    if (is_long) look_for_few(&e, s, target, &d);
     leave_out(&e, target, &d);
     go_other_ways(&e, target, &d);
     if (d.count > 1 && (is_long || !one_switch_is_enough(&e, s, target, &d))) look_for_two(&e, target, all, &d);
   }
+  if (e.left < BATCH * e.each) e.left = BATCH * e.each;
+  if (d.count <= LONG) shorten_delays(&e, target, &d);
   munmap(e.cost, BATCH * sizeof *e.cost);
-  shorten_delays(b, target, &d);
 
   // A departure may name a thread that cannot run then. Writes down what really happens.
   outcome_t outcome;
@@ -232,7 +257,9 @@ void shrink(const search_t *s, failure_t *failure) {
   departures_t all = failure->departures;
   uint64_t limit = b->instruction_limit;
   bool hangs = failure->outcome.reason != STOP_EXIT;
+  // An attempt that takes much longer than the failure does not lead to it, but it may never end.
   if (hangs) box_expect_hang(b);
+  else box_expect_end(b, failure->outcome.instructions);
   departures_t d = shortest(s, &failure->outcome, &all);
   if (hangs) {
     // The attempts were short, so what they took for a hang can be slow. The result has to hang.
@@ -244,6 +271,8 @@ void shrink(const search_t *s, failure_t *failure) {
       free(d.list);
       d = shortest(s, &failure->outcome, &all);
     }
+  } else {
+    b->instruction_limit = limit;
   }
   free(all.list);
   failure->departures = d;

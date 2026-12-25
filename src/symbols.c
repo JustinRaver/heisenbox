@@ -13,7 +13,7 @@
 #include "inlines.h"
 
 enum { ELF_HEADER = 64, SEGMENT_HEADER = 56, SECTION_HEADER = 64, SYMBOL_ENTRY = 24 };
-enum { PT_LOAD = 1, PN_XNUM = 0xffff };
+enum { PT_LOAD = 1, PF_X = 1, PN_XNUM = 0xffff, PAGE = 4096 };
 enum { SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_NOBITS = 8, SHT_DYNSYM = 11 };
 enum { SHF_ALLOC = 0x2, SHF_EXECINSTR = 0x4, SHF_COMPRESSED = 0x800, COMPRESSED_WITH_ZLIB = 1 };
 enum { SHN_UNDEF = 0, SHN_LORESERVE = 0xff00, SHN_XINDEX = 0xffff };
@@ -51,6 +51,7 @@ typedef struct {
 
 typedef struct {
   uint64_t offset, address, size;
+  bool executable;
 } segment_t;
 
 // Where the files of one line program are among all sources.
@@ -123,8 +124,9 @@ static void read_segments(symbols_t *s, uint64_t table, uint64_t count) {
   for (uint64_t i = 0; i < count && table <= s->file.size && i < (s->file.size - table) / SEGMENT_HEADER; i++) {
     cursor_t c = cursor((bytes_t){s->file.data + table + i * SEGMENT_HEADER, SEGMENT_HEADER});
     if (u32(&c) != PT_LOAD) continue;
-    u32(&c);
-    segment_t segment = {.offset = u64(&c), .address = u64(&c)};
+    segment_t segment = {.executable = u32(&c) & PF_X};
+    segment.offset = u64(&c);
+    segment.address = u64(&c);
     u64(&c);
     segment.size = u64(&c);
     if (!grow(&s->out_of_memory, &s->segments, s->segment_count, &s->segment_cap, sizeof *s->segments)) return;
@@ -180,7 +182,11 @@ static int by_place(const void *a, const void *b) {
   return (x->order > y->order) - (x->order < y->order);
 }
 
-static bool mapping_symbol(const char *name) { return name[0] == '$' && (name[1] == 'x' || name[1] == 'd'); }
+// Such a name says nothing to anybody: "$x" and "$d" tell code from data, and ".L" stands for what the compiler
+// put together, for example several small variables, which have names of their own as well.
+static bool internal_symbol(const char *name) {
+  return (name[0] == '$' && (name[1] == 'x' || name[1] == 'd')) || (name[0] == '.' && name[1] == 'L');
+}
 
 // Leaves one candidate per place, with the largest size any of its names has.
 static void merge_aliases(candidates_t *all) {
@@ -226,7 +232,7 @@ static void collect_symbols(symbols_t *s, bytes_t table, bytes_t strings, candid
     uint64_t address = u64(&c), size = u64(&c);
     int type = info & 0xf;
     const char *name = string_at(strings, name_offset);
-    if (!name || !*name || mapping_symbol(name)) continue;
+    if (!name || !*name || internal_symbol(name)) continue;
     if (section == SHN_UNDEF || (section >= SHN_LORESERVE && section != SHN_XINDEX)) continue;
     candidate_t candidate = {address, size, section, info >> 4 == STB_LOCAL, order, name};
     if (type == STT_FUNC || type == STT_GNU_IFUNC) PUSH(s, *functions, candidate);
@@ -617,6 +623,17 @@ bool symbols_address(const symbols_t *s, uint64_t file_offset, uint64_t *address
   return false;
 }
 
+bool symbols_code_address(const symbols_t *s, uint64_t file_offset, uint64_t *address) {
+  for (size_t i = 0; i < s->segment_count; i++) {
+    const segment_t *segment = &s->segments[i];
+    if (!segment->executable || segment->offset >= after(file_offset, PAGE)) continue;
+    if (file_offset >= after(segment->offset, segment->size)) continue;
+    *address = segment->address + (file_offset - segment->offset);
+    return true;
+  }
+  return false;
+}
+
 static const char *source_path(source_t *source) {
   if (source->path) return source->path;
   const char *parts[] = {source->comp_dir, source->dir, source->name};
@@ -715,11 +732,19 @@ bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uin
   return true;
 }
 
-bool symbols_find_object(const symbols_t *s, const char *name, uint64_t *address) {
-  for (size_t i = 0; i < s->objects.count; i++) {
-    if (strcmp(s->object_names.list[s->objects.list[i].item].raw, name)) continue;
-    *address = s->objects.list[i].start;
+static bool find_by_name(const spans_t *spans, const names_t *names, const char *name, uint64_t *address) {
+  for (size_t i = 0; i < spans->count; i++) {
+    if (strcmp(names->list[spans->list[i].item].raw, name)) continue;
+    *address = spans->list[i].start;
     return true;
   }
   return false;
+}
+
+bool symbols_find_object(const symbols_t *s, const char *name, uint64_t *address) {
+  return find_by_name(&s->objects, &s->object_names, name, address);
+}
+
+bool symbols_find_function(const symbols_t *s, const char *name, uint64_t *address) {
+  return find_by_name(&s->functions, &s->function_names, name, address);
 }

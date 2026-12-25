@@ -4,7 +4,7 @@
 #ifndef HEISENBOX_PROFILE_H
 #define HEISENBOX_PROFILE_H
 
-#include "box.h"
+#include "names.h"
 
 #define MOST_FOUND_POINTS 16384
 #define MOST_FOUND_PAIRS 65536
@@ -20,7 +20,8 @@ typedef struct {
   struct {
     uint64_t page;
     uint32_t slot, hits;
-    bool open;             // part of an open pair, or a system call
+    bool own;
+    enum rank rank;
   } points[MOST_FOUND_POINTS];
   struct {
     uint32_t first, second;  // indices of points
@@ -30,7 +31,7 @@ typedef struct {
 } profile_t;
 
 // Runs the plan twice under observation: the first run finds the shared memory, the second
-// one the instructions that touch it.
-void profile_run(box_t *b, const plan_t *plan, profile_t *result);
+// one the instructions that touch it. The files tell which of them are the user's own.
+void profile_run(box_t *b, const plan_t *plan, files_t *files, profile_t *result);
 
 #endif

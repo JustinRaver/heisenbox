@@ -50,13 +50,17 @@ typedef struct {
   uint64_t delay;         // machine time that passes at that moment, in nanoseconds
 } departure_t;
 
+// Where it is most promising to stop a thread: before memory that no lock guards is touched for the
+// user's own code; before it is touched for any code; or anywhere else.
+enum rank { OWN_POINT, OPEN_POINT, OTHER_POINT, RANKS };
+
 // An instruction before which a thread may be stopped: a place in a page of code, named by
 // the contents of the page, so that it stays the same wherever the page is loaded.
 typedef struct {
   uint64_t page;
   uint32_t slot;
-  uint64_t hits;          // how often all threads together met it in the profile
-  uint64_t contested;     // how often another thread could have run instead
+  bool own;               // in source code of the user, or in a function that it calls
+  enum rank rank;
 } point_t;
 
 typedef struct {
@@ -99,7 +103,7 @@ typedef struct {
 enum rule {
   RULE_ORDER,             // the default order, except where an alarm goes off
   RULE_PRIORITY,          // the thread with the highest random priority runs; alarms lower it
-  RULE_WALK,              // switch at random, at one of `walk` points
+  RULE_WALK,              // switch at random, at one of `walk` points of `walk_rank` or a better one
 };
 typedef struct {
   const departure_t *list;
@@ -108,6 +112,7 @@ typedef struct {
   enum rule rule;
   uint64_t seed;
   uint32_t walk;
+  enum rank walk_rank;
   uint64_t pause;         // with RULE_WALK: how much time passes at each switch
   uint32_t alarms;
   struct {
@@ -122,6 +127,12 @@ typedef struct {
 // The timers and timeouts that the program has started: the longest of each power of two, in
 // nanoseconds.
 #define TIMERS 64
+
+// A thread at a point.
+typedef struct {
+  uint32_t hits;          // how often it has been there
+  uint32_t stop;          // the next hit at which the list wants it to give way, or 0
+} tally_t;
 
 // What a snapshot has to keep.
 typedef struct {
@@ -146,10 +157,10 @@ typedef struct {
 
   const points_t *points;
   uint32_t point_count;   // when the tables below were made
-  uint32_t *hits;         // by thread and point
+  tally_t *tallies;       // by thread and point
   uint64_t *totals;       // by point
   uint64_t *contested;    // by point: only while another thread could run
-  bool *armed;            // points at which something may have to happen
+  bool *armed;            // points that an alarm is about
 
   map_t kinds;            // name of a thread to its kind, as far as the profile knows it
   coverage_t *coverage;   // null if nobody wants to know
@@ -163,7 +174,9 @@ typedef struct {
   bool passed;            // it has happened just now
   uint64_t rule_end;      // the instruction count at which the rule ends
   bool rule_over;
-  map_t list_index;
+  map_t list_index;       // of the departures, and of the first one of a thread at a point
+  uint32_t *list_later;   // for each departure the next one of the same thread at the same point, plus one, or 0
+  uint32_t list_cap;
 
   // What happened since the last choice.
   bool interrupted, yielded, woke;
@@ -180,6 +193,7 @@ typedef struct {
 } schedule_t;
 
 uint32_t points_add(points_t *p, uint64_t page, uint32_t slot);
+const point_t *points_find(const points_t *p, uint64_t page, uint32_t slot);  // null if it is none
 
 void schedule_init(schedule_t *s);
 void schedule_start(schedule_t *s);

@@ -28,6 +28,12 @@ typedef struct {
   uint32_t visits_count, visits_cap;
   map_t point_index, pair_index;
   struct {
+    uint64_t pc, back;     // where it was when it was met first, and where that function returned to
+    uint32_t thread, age;  // who met it and when, which gives it a name
+    bool open;             // part of an open pair, or a system call
+    bool unguarded;        // the same, but one of the two threads may have ended before the other came
+  } met[MOST_FOUND_POINTS];
+  struct {
     int depth;
     uint32_t count;
     uint64_t target[TARGETS];
@@ -39,7 +45,7 @@ typedef struct {
   profile_t *result;
 } watch_t;
 
-static uint32_t add_point(watch_t *w, machine_t *m, uint64_t pc) {
+static uint32_t add_point(watch_t *w, machine_t *m, uint32_t thread, uint64_t pc) {
   profile_t *r = w->result;
   uint64_t page = m->cpu.page->identity;
   uint32_t slot = (uint32_t)(pc & (PAGE_SIZE - 1)) >> 1;
@@ -49,7 +55,10 @@ static uint32_t add_point(watch_t *w, machine_t *m, uint64_t pc) {
     r->points[r->point_count].page = page;
     r->points[r->point_count].slot = slot;
     r->points[r->point_count].hits = 0;
-    r->points[r->point_count].open = false;
+    w->met[r->point_count].pc = pc;
+    w->met[r->point_count].back = m->cpu.x[1];
+    w->met[r->point_count].thread = thread;
+    w->met[r->point_count].age = m->mapping_count;
     *at = ++r->point_count;
   }
   r->points[*at - 1].hits++;
@@ -70,8 +79,10 @@ static void add_pair(watch_t *w, const thread_t *threads, const struct visit *fi
   if (r->pairs[*known - 1].open) return;
   r->pairs[*known - 1].first_by = threads[first->thread].name;
   r->pairs[*known - 1].second_by = threads[second->thread].name;
-  if (threads[first->thread].ended || locks_overlap(&w->locks, first->locks, second->locks)) return;
-  r->pairs[*known - 1].open = r->points[first->point].open = r->points[second->point].open = true;
+  if (locks_overlap(&w->locks, first->locks, second->locks)) return;
+  w->met[first->point].unguarded = w->met[second->point].unguarded = true;
+  if (threads[first->thread].ended) return;
+  r->pairs[*known - 1].open = w->met[first->point].open = w->met[second->point].open = true;
 }
 
 static void add_visit(watch_t *w, const thread_t *threads, uint32_t granule, struct visit now) {
@@ -108,7 +119,7 @@ static void watch_access(observer_t *o, machine_t *m, const access_t *a) {
   if (granule == NOBODY) return;
   bool writes = a->kind == ACCESS_WRITE || a->kind == ACCESS_ATOMIC;
   if (!w->second) shared_mark(&w->shared, granule, thread, writes);
-  else if (shared_conflicts(&w->shared, granule)) meet(w, m, granule, thread, a->by_kernel ? w->call[thread].point : add_point(w, m, a->pc), writes);
+  else if (shared_conflicts(&w->shared, granule)) meet(w, m, granule, thread, a->by_kernel ? w->call[thread].point : add_point(w, m, thread, a->pc), writes);
   if (writes && !a->by_kernel) locks_change(&w->locks, thread, (uint64_t)granule << 3 | (a->va & 7), a);
 }
 
@@ -131,8 +142,8 @@ static void watch_syscall(observer_t *o, machine_t *m, uint64_t pc) {
   uint32_t thread = shared_thread(&w->shared, m);
   uint64_t number = m->cpu.x[17], from, to;
   if (thread == NOBODY) return;
-  uint32_t point = w->second ? add_point(w, m, pc) : NO_POINT;
-  if (point != NO_POINT) w->result->points[point].open = true;
+  uint32_t point = w->second ? add_point(w, m, thread, pc) : NO_POINT;
+  if (point != NO_POINT) w->met[point].open = w->met[point].unguarded = true;
   w->call[thread].point = point;
   w->call[thread].moves_data = syscall_moves_data(number);
   if (syscall_takes_memory(number, &m->cpu.x[10], &from, &to)) shared_range(&w->shared, m, from, to, take_away, &(taking_t){w, m, thread});
@@ -169,12 +180,29 @@ static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
   shared_forget(&((watch_t *)o)->shared);
 }
 
-void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
+// It takes long to look up what a place in the code is called, so that is done only once.
+static void rank_points(const watch_t *w, const box_t *b, files_t *files) {
+  profile_t *r = w->result;
+  names_t names = names_of(b->m, files);
+  for (uint32_t i = 0; i < r->point_count; i++) {
+    const point_t *known = points_find(&b->points, r->points[i].page, r->points[i].slot);
+    uint32_t thread = w->met[i].thread, age = w->met[i].age;
+    r->points[i].own = known ? known->own
+                             : source_of(&names, thread, age, w->met[i].pc) == OWN_SOURCE ||
+                                   source_of(&names, thread, age, w->met[i].back - 1) == OWN_SOURCE;
+    r->points[i].rank = r->points[i].own && w->met[i].unguarded ? OWN_POINT : w->met[i].open ? OPEN_POINT : OTHER_POINT;
+  }
+  names_free(&names);
+}
+
+void profile_run(box_t *b, const plan_t *plan, files_t *files, profile_t *result) {
   machine_t *m = b->m;
   coverage_t *coverage = m->schedule.coverage;
   static watch_t w;
-  w = (watch_t){.observer = {.access = watch_access, .syscall = watch_syscall, .resumed = watch_resumed,
-                             .call = watch_call, .choice = watch_choice, .event = watch_event}, .result = result};
+  memset(&w, 0, sizeof w);
+  w.observer = (observer_t){.access = watch_access, .syscall = watch_syscall, .resumed = watch_resumed,
+                            .call = watch_call, .choice = watch_choice, .event = watch_event};
+  w.result = result;
   result->point_count = result->pair_count = result->thread_count = 0;
   shared_init(&w.shared, m);
   locks_init(&w.locks);
@@ -191,6 +219,7 @@ void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
     box_run(b, plan);
   }
   m->observer = NULL;
+  rank_points(&w, b, files);
   for (uint32_t i = 0; i < m->schedule.thread_count; i++) {
     if (!w.outer[i].count) continue;
     result->threads[result->thread_count].name = m->schedule.threads[i].name;

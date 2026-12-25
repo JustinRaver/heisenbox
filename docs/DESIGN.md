@@ -106,6 +106,14 @@ one. A variable passes for that if a thread sets it, gives the other lock back, 
 later before anybody else has changed it. A wrong guess costs time but no failure is lost: closed
 pairs are tried as well, only less often.
 
+Most of these points are in the libraries: `tests/programs/counter.c`, two threads that spend money
+from one account, has 88 of them. So points have *ranks*. The first rank is for those that are part of
+an open pair and stand in the user's own source code, or in a function that this code calls
+directly: 7 of the 88. The debug information tells whose code it is: paths of the C library, of compilers
+and of package folders are known, and a program in Go tells itself where Go was installed.
+The second rank is for all other points of open pairs, the third one for the rest. A program without
+debug information has no points of the first rank, and nothing else changes for it.
+
 ## The search
 
 `src/search.c` tries schedules in generations. Three kinds take turns:
@@ -115,11 +123,22 @@ pairs are tried as well, only less often.
    variants are the kinds of threads that could run instead (threads with the same start function
    are of one kind), and a pause that is longer than the longest timer of the program.
 2. **Random schedules**: random priorities with a few forced switches, as in PCT [1], or random
-   switches. In half of them the first switch is aimed: the thread waits before one instruction of
-   an open pair until another thread has passed the other one, as in race-directed testing [2].
+   switches, most of them only at points of the first rank. In half of the former the first switch is aimed:
+   the thread waits before one instruction of an open pair until another thread has passed the other
+   one, as in race-directed testing [2].
 3. **Variations** of schedules that were worth keeping. One is kept if two instructions of
    different threads met in it as they had never met before, or met a new number of times, or if it
-   executed code for the first time. Pairs that have not met yet are preferred as aims.
+   executed code for the first time. Pairs that have not met yet are preferred as aims. Some variations
+   repeat only the beginning, and go on at random from there.
+
+Three of four switches are placed at points of the first rank, the others at all points: the fault can
+be in a library, and a long loop in the user's code must not crowd out everything else. The first 512
+schedules are mostly of the first two kinds, because there is little to vary yet.
+
+All three are needed. Most faults are found by a single switch. SafeStack, a lock-free stack that
+is known for its fault, needs three threads and at least five switches at the right places among a
+few lines. Random switches there made schedules that came close, and variations of those reached
+the failure, after tens of thousands of schedules.
 
 Everything a generation tries depends only on the seed and on earlier generations. So the
 result, down to the number of the schedule, does not depend on the number of workers.
@@ -172,11 +191,16 @@ that fails in the same way:
    that is left is needed.
 3. It leads a departure to another thread, if that makes one or two others superfluous.
 4. It looks elsewhere: all single switches of the default order, then all pairs of the first list.
+5. Pauses become as short as possible.
 
-If the list has more than 200 departures, the single switches of the default order come before
-step 2. All this may cost as many instructions as the search did, but at least 50 billion, or as many as 300
+If the list has more than 200 departures, it looks elsewhere before step 2: among the single switches,
+and among up to 4,000 random schedules with a few switches. A random walk can leave a list with 79,000
+departures, where nearly every one matters, because each one changes how far the threads get until the
+next. That failure in `pbzip2` turned out to need four of them.
+
+All this may cost as many instructions as the search did, but at least 50 billion, or as many as 300
 runs that fail. The limit is counted in instructions and not in seconds, so the result is the same on
-every computer.
+every computer. An attempt that takes more than twice as many instructions as the failure is given up.
 
 ## The story
 

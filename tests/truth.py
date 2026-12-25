@@ -562,7 +562,7 @@ class Checker:
 
 # ---- running ----
 
-def compile_all(programs, folder):
+def compile_all(programs, folder, zig):
     for p in programs:
         with open(os.path.join(folder, p.name + ".c"), "w") as f:
             f.write("\n".join(p.lines) + "\n")
@@ -570,15 +570,17 @@ def compile_all(programs, folder):
     commands = []
     for p in programs:
         common = f"riscv64-linux-gnu-gcc -std=gnu23 -g {p.optimize} -w -static"
-        if p.libc == "musl":
+        if zig:
+            commands.append(f"{zig} cc -target riscv64-linux-musl -std=gnu23 -g {p.optimize} -w -static -o {p.name} {p.name}.c")
+        elif p.libc == "musl":
             commands.append(f'{common} -nostdinc -isystem /usr/include/riscv64-linux-musl -isystem "$(riscv64-linux-gnu-gcc -print-file-name=include)" '
                             f"-nostdlib -o {p.name} {musl}/crt1.o {musl}/crti.o {p.name}.c -L{musl} -lc -lgcc -lgcc_eh {musl}/crtn.o")
         else:
             commands.append(f"{common} -pthread -o {p.name} {p.name}.c")
     with open(os.path.join(folder, "build.txt"), "w") as f:
         f.write("\n".join(commands) + "\n")
-    build = "xargs -d '\\n' -P 8 -n 1 sh -c < build.txt"
-    if shutil.which("riscv64-linux-gnu-gcc"):
+    build = "tr '\\n' '\\0' < build.txt | xargs -0 -P 8 -n 1 sh -c"
+    if zig or shutil.which("riscv64-linux-gnu-gcc"):
         subprocess.run(["sh", "-c", build], cwd=folder, check=True)
     else:
         subprocess.run(["docker", "run", "--rm", "--network", "none", "-v", f"{folder}:/w", "-w", "/w", "heisenbox-toolchain", "sh", "-c", build], check=True)
@@ -632,13 +634,14 @@ def main():
     parser.add_argument("--seeds", type=int, default=2, help="how many failures to look for in each program")
     parser.add_argument("--schedules", type=int, default=2000)
     parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    parser.add_argument("--zig", help="compile with this zig, for example 'python3 -m ziglang', and not with GCC")
     parser.add_argument("--folder", help="keep the programs here")
     parser.add_argument("--keep", action="store_true", help="and all failures")
     options = parser.parse_args()
     folder = os.path.abspath(options.folder or tempfile.mkdtemp(prefix="heisenbox-truth-"))
     os.makedirs(folder, exist_ok=True)
     programs = [Program(i, options.seed) for i in range(options.first, options.first + options.programs)]
-    compile_all(programs, folder)
+    compile_all(programs, folder, options.zig)
     claims, wrong, stories = collections.Counter(), 0, 0
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
         for result in pool.map(lambda p: try_program(p, folder, options), programs):

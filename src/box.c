@@ -47,16 +47,21 @@ void box_set_limits(box_t *b, uint64_t instructions, uint64_t time) {
   b->time_limit += time;
 }
 
-void box_expect_hang(box_t *b) {
-  uint64_t enough = b->rule_limit + 4 * b->usual + 4 * LEAST_RULE;
+static void lower_limit(box_t *b, uint64_t enough) {
   if (enough < b->instruction_limit) b->instruction_limit = enough;
 }
 
-void box_skip_start(box_t *b) {
-  const plan_t in_order = {0};
-  run_until(b, &in_order, b->start_count + b->instruction_limit);
-  uint64_t choice = b->m->schedule.begun_at;
-  if (!choice || run_until(b, &in_order, choice - 1) != STOP_LIMIT) return;
+void box_expect_hang(box_t *b) { lower_limit(b, b->rule_limit + 4 * b->usual + 4 * LEAST_RULE); }
+
+void box_expect_end(box_t *b, uint64_t instructions) { lower_limit(b, 2 * instructions + LEAST_RULE); }
+
+uint64_t box_first_choice(box_t *b) {
+  run_until(b, &(plan_t){0}, b->start_count + b->instruction_limit);
+  return b->m->schedule.begun_at;
+}
+
+void box_skip_to(box_t *b, uint64_t choice) {
+  if (!choice || run_until(b, &(plan_t){0}, choice - 1) != STOP_LIMIT) return;
   b->start = machine_snapshot(b->m);
   b->skipped = b->m->cpu.icount - b->start_count;
 }

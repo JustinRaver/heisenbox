@@ -27,16 +27,21 @@ uint32_t points_add(points_t *p, uint64_t page, uint32_t slot) {
     p->list = realloc(p->list, p->cap * sizeof *p->list);
     if (!p->list) abort();
   }
-  p->list[p->count] = (point_t){.page = page, .slot = slot};
+  p->list[p->count] = (point_t){.page = page, .slot = slot, .rank = OTHER_POINT};
   *at = ++p->count;
   return p->count - 1;
+}
+
+const point_t *points_find(const points_t *p, uint64_t page, uint32_t slot) {
+  const uint32_t *at = map_get(&p->index, point_key(page, slot));
+  return at ? &p->list[*at - 1] : NULL;
 }
 
 uint32_t machine_user_code(cpu_t *c, uint32_t slot) {
   const schedule_t *s = &c->m->schedule;
   if (s->coverage) coverage_code(s->coverage, c->page, slot);
-  uint32_t *at = s->points ? map_get(&s->points->index, point_key(c->page->identity, slot)) : NULL;
-  return at ? *at - 1 : NO_POINT;
+  const point_t *p = s->points ? points_find(s->points, c->page->identity, slot) : NULL;
+  return p ? (uint32_t)(p - s->points->list) : NO_POINT;
 }
 
 // ---- what to follow ----
@@ -49,29 +54,52 @@ void schedule_init(schedule_t *s) {
 
 // Forgets all counts. To be called while no run is under way; decoded code has to be flushed.
 void schedule_use_points(schedule_t *s, const points_t *points) {
-  if (s->hits) munmap(s->hits, (size_t)MAX_THREADS * s->point_count * sizeof *s->hits);
+  if (s->tallies) munmap(s->tallies, (size_t)MAX_THREADS * s->point_count * sizeof *s->tallies);
   free(s->totals);
   free(s->contested);
   free(s->armed);
   s->points = points;
   s->point_count = points->count;
-  s->hits = NULL;
+  s->tallies = NULL;
   s->totals = calloc(points->count + 1, sizeof *s->totals);
   s->contested = calloc(points->count + 1, sizeof *s->contested);
   s->armed = calloc(points->count + 1, sizeof *s->armed);
   if (!s->totals || !s->contested || !s->armed) abort();
   if (!points->count) return;
-  s->hits = mmap(NULL, (size_t)MAX_THREADS * points->count * sizeof *s->hits, PROT_READ | PROT_WRITE,
-                 MAP_PRIVATE | MAP_ANON, -1, 0);
-  if (s->hits == MAP_FAILED) abort();
+  s->tallies = mmap(NULL, (size_t)MAX_THREADS * points->count * sizeof *s->tallies, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+  if (s->tallies == MAP_FAILED) abort();
 }
 
 static int64_t random_priority(const schedule_t *s, const thread_t *t) {
   return (int64_t)(mix(s->plan.seed, t->name) >> 2) + 1;
 }
 
+// No departure has the count 0. This key stands for the first one of the thread at the point.
+#define FIRST 0
+
 static uint64_t departure_key(uint32_t thread, uint32_t why, uint32_t point, uint32_t count) {
   return mix(mix(thread, (uint64_t)why << 32 | point), count);
+}
+
+static void index_list(schedule_t *s) {
+  const plan_t *plan = &s->plan;
+  map_clear(&s->list_index);
+  if (plan->count > s->list_cap) {
+    s->list_cap = plan->count;
+    s->list_later = realloc(s->list_later, s->list_cap * sizeof *s->list_later);
+    if (!s->list_later) abort();
+  }
+  for (uint32_t i = plan->count; i-- > 0;) {
+    const departure_t *d = &plan->list[i];
+    if (d->count == FIRST) continue;
+    *map_put(&s->list_index, departure_key(d->thread, d->why, d->point, d->count)) = i + 1;
+    if (d->why != WHY_POINT) continue;
+    uint32_t *link = map_put(&s->list_index, departure_key(d->thread, WHY_POINT, d->point, FIRST));
+    while (*link && plan->list[*link - 1].count <= d->count) link = &s->list_later[*link - 1];
+    s->list_later[i] = *link;
+    *link = i + 1;
+  }
 }
 
 void schedule_follow(schedule_t *s, const plan_t *plan) {
@@ -91,12 +119,11 @@ void schedule_follow(schedule_t *s, const plan_t *plan) {
     s->armed[plan->alarm[i].point] = true;
     if (plan->alarm[i].until != NO_POINT) s->armed[plan->alarm[i].until] = true;
   }
-  map_clear(&s->list_index);
-  for (uint32_t i = 0; i < plan->count; i++) {
-    const departure_t *d = &plan->list[i];
-    *map_put(&s->list_index, departure_key(d->thread, d->why, d->point, d->count)) = i + 1;
-    if (d->why == WHY_POINT && d->point < s->point_count) s->armed[d->point] = true;
-  }
+  index_list(s);
+}
+
+static tally_t *tally_of(const schedule_t *s, uint32_t thread, uint32_t point) {
+  return &s->tallies[(size_t)thread * s->point_count + point];
 }
 
 static bool list_is_over(const schedule_t *s) { return s->plan.handover && s->choices >= s->plan.handover; }
@@ -149,7 +176,7 @@ void schedule_save(const schedule_t *s, schedule_saved_t *saved) {
 }
 
 void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
-  if (s->hits) memset(s->hits, 0, (size_t)s->thread_count * s->point_count * sizeof *s->hits);
+  if (s->tallies) memset(s->tallies, 0, (size_t)s->thread_count * s->point_count * sizeof *s->tallies);
   if (s->totals) memset(s->totals, 0, s->point_count * sizeof *s->totals);
   if (s->contested) memset(s->contested, 0, s->point_count * sizeof *s->contested);
   memcpy(s->threads, saved->threads, saved->thread_count * sizeof *s->threads);
@@ -254,8 +281,13 @@ static uint32_t follow_rule(schedule_t *s, const uint32_t *runnable, uint32_t n,
     s->threads[found].priority = ++s->highest;
     return found;
   }
-  for (uint32_t i = 0; i < s->plan.alarms; i++)
-    if (s->plan.alarm[i].point == NO_POINT && s->plan.alarm[i].hit == s->choices) return random_other(s, runnable, n);
+  for (uint32_t i = 0; i < s->plan.alarms; i++) {
+    if (s->plan.alarm[i].point != NO_POINT || s->plan.alarm[i].hit != s->choices) continue;
+    uint32_t other = random_other(s, runnable, n);  // it stays ahead, or the next choice would undo this one
+    if (other != s->last) s->threads[s->last].priority = --s->lowest;
+    s->threads[other].priority = ++s->highest;
+    return other;
+  }
   if (!rule_applies(s)) return dull;
   if (s->plan.rule == RULE_PRIORITY) {
     if (gives_way) s->threads[s->last].priority = --s->lowest;
@@ -291,7 +323,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   if (n == 1) {
     // Nothing to choose, but being stopped takes time as well.
     if (s->record && s->interrupted)
-      log_departure(s, (departure_t){last->name, last->name, WHY_POINT, s->point, s->hits[(size_t)s->last * s->point_count + s->point], s->delay});
+      log_departure(s, (departure_t){last->name, last->name, WHY_POINT, s->point, tally_of(s, s->last, s->point)->hits, s->delay});
     return runnable[0];
   }
 
@@ -301,7 +333,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   bool gives_way = why == WHY_POINT || why == WHY_YIELD || (why == WHY_TICK && last->ticks >= SPINNING);
   uint32_t dull = can_go_on && (!gives_way || why == WHY_POINT) ? s->last : made->next;
 
-  uint32_t count = why == WHY_POINT ? s->hits[(size_t)s->last * s->point_count + s->point] : ++last->met[why];
+  uint32_t count = why == WHY_POINT ? tally_of(s, s->last, s->point)->hits : ++last->met[why];
   uint32_t point = why == WHY_POINT ? s->point : 0, choice = dull;
   const departure_t *d = find_departure(s, last->name, why, point, count);
   if (!d) choice = follow_rule(s, runnable, n, why, gives_way, dull);
@@ -380,16 +412,31 @@ static void note_touch(cpu_t *c, const behind_t *b, const op_t *op, uint32_t thr
   if (place != NOBODY) coverage_touch(v, place, thread, b->point, b->touch != TOUCH_READ);
 }
 
+// The departure of the list at this hit, or null.
+static const departure_t *count_hit(schedule_t *s, uint32_t self, uint32_t point) {
+  tally_t *t = tally_of(s, self, point);
+  uint32_t hit = ++t->hits, name = s->threads[self].name;
+  if (hit == 1) {
+    const departure_t *first = find_departure(s, name, WHY_POINT, point, FIRST);
+    t->stop = first ? first->count : 0;
+  }
+  if (hit != t->stop) return NULL;
+  const departure_t *d = find_departure(s, name, WHY_POINT, point, hit);
+  uint32_t later = d ? s->list_later[d - s->plan.list] : 0;
+  t->stop = later ? s->plan.list[later - 1].count : 0;
+  return d;
+}
+
 // Whether the plan wants the thread to give way here, and how much time shall pass.
-static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, uint32_t place, uint64_t *delay) {
+static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t place, uint64_t *delay) {
   uint64_t total = ++s->totals[point], contested = s->contested[point] += s->runnable > 1;
+  const departure_t *d = count_hit(s, self, point);
   if (s->passed) return true;
+  if (d) {
+    *delay = d->delay;
+    return true;
+  }
   if (s->armed[point]) {
-    const departure_t *d = find_departure(s, s->threads[self].name, WHY_POINT, point, hit);
-    if (d) {
-      *delay = d->delay;
-      return true;
-    }
     // The thread still has to execute this instruction. It is stopped at the next point.
     bool same_place = s->held_at == place || s->held_at == NOBODY || place == NOBODY;  // nobody knows what a system call touches
     if (s->held != NOBODY && s->held != self && s->until == point && same_place) s->passed = true;
@@ -406,7 +453,8 @@ static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, 
       return true;
     }
   }
-  if (s->plan.rule != RULE_WALK || !rule_applies(s) || next_random(&s->random) % s->plan.walk) return false;
+  if (s->plan.rule != RULE_WALK || !rule_applies(s) || s->points->list[point].rank > s->plan.walk_rank) return false;
+  if (next_random(&s->random) % s->plan.walk) return false;
   *delay = s->plan.pause;
   return true;
 }
@@ -421,9 +469,8 @@ bool machine_point(cpu_t *c, const behind_t *b, const op_t *op, uint64_t pc) {
   if (t->resume_at == pc) {
     t->resume_at = 0;
   } else {
-    uint32_t hit = ++s->hits[(size_t)self * s->point_count + b->point];
     uint64_t delay = 0;
-    if (is_stop(s, self, b->point, hit, s->armed[b->point] ? touched_place(c, b, op) : NOBODY, &delay)) {
+    if (is_stop(s, self, b->point, s->armed[b->point] ? touched_place(c, b, op) : NOBODY, &delay)) {
       t->resume_at = pc;
       s->interrupted = true;
       s->point = b->point;

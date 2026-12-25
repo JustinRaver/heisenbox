@@ -40,9 +40,12 @@ typedef struct {
 // Takes over a machine that has stopped with STOP_START.
 void box_init(box_t *b, machine_t *m, int workers);
 
-// All runs are the same until there is something to choose for the first time. From now on
-// they begin right before that moment.
-void box_skip_start(box_t *b);
+// Runs the test in the default order. Returns the instruction count at which there was something to
+// choose for the first time, or 0.
+uint64_t box_first_choice(box_t *b);
+
+// All runs are the same until that moment. From now on they begin right before it.
+void box_skip_to(box_t *b, uint64_t choice);
 
 // Runs the test once from the start.
 outcome_t box_run(box_t *b, const plan_t *plan);
@@ -56,6 +59,9 @@ void box_set_limits(box_t *b, uint64_t instructions, uint64_t time);
 
 // The program hangs, that is certain now. Less work is enough to see it again.
 void box_expect_hang(box_t *b);
+
+// The same if the only runs of interest end like one that took so many instructions.
+void box_expect_end(box_t *b, uint64_t instructions);
 bool outcome_fails(const outcome_t *o);
 bool outcome_same(const outcome_t *a, const outcome_t *b);
 

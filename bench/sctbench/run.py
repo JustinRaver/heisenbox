@@ -56,6 +56,7 @@ with concurrent.futures.ThreadPoolExecutor(options.at_once) as pool:
         print(f'{name:55} {summary(results[name])}', flush=True)
 print(f'found {sum(any(r.get("found") for r in runs) for runs in results.values())} of {len(results)}')
 if options.json:
+    options.json.parent.mkdir(parents=True, exist_ok=True)
     options.json.write_text(json.dumps(results, indent=1))
 errors = sum('error' in r for runs in results.values() for r in runs)
 if errors:

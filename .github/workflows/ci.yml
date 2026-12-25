@@ -33,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64, runner: macos-15 }
+          - { name: macos-arm64, runner: macos-26 }
           - { name: linux-arm64, runner: ubuntu-24.04-arm }
           - { name: linux-x86_64, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
@@ -130,6 +130,8 @@ jobs:
           cp artifacts/guest/guest.img .
           docker build -q -t heisenbox-toolchain guest
           python3 tests/truth.py --programs 60 --seeds 2
+          python3 -m venv tools && tools/bin/pip install -q ziglang
+          python3 tests/truth.py --programs 60 --seeds 2 --seed 2 --zig "$PWD/tools/bin/python -m ziglang"
 
   sanitizers:
     needs: guest
