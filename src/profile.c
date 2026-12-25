@@ -4,6 +4,7 @@
 #include "shared.h"
 
 #define VISITS 12
+#define TARGETS 16
 
 // The last few that touched a piece of memory.
 typedef struct {
@@ -25,6 +26,11 @@ typedef struct {
   visits_t *visits;
   uint32_t visits_count, visits_cap;
   map_t point_index, pair_index;
+  struct {
+    int depth;
+    uint32_t count;
+    uint64_t target[TARGETS];
+  } outer[MAX_THREADS];    // the functions that each thread called from its outermost one
   profile_t *result;
 } watch_t;
 
@@ -107,6 +113,23 @@ static void watch_syscall(observer_t *o, machine_t *m, uint64_t pc) {
   shared_forget(&w->shared);
 }
 
+static void watch_call(observer_t *o, machine_t *m, uint64_t target, uint64_t back) {
+  watch_t *w = (watch_t *)o;
+  uint32_t thread = w->second ? shared_thread(&w->shared, m) : NOBODY, i = 0;
+  if (thread == NOBODY) return;
+  w->outer[thread].depth += back ? 1 : -1;
+  if (!back || w->outer[thread].depth != 2) return;
+  while (i < w->outer[thread].count && w->outer[thread].target[i] != target) i++;
+  if (i < TARGETS && i == w->outer[thread].count) w->outer[thread].target[w->outer[thread].count++] = target;
+}
+
+// The C library calls the start function of a thread from there, among a few of its own.
+static uint32_t kind_of_thread(const watch_t *w, uint32_t thread) {
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < w->outer[thread].count; i++) sum += mix(1, w->outer[thread].target[i]);
+  return (uint32_t)mix(2, sum);
+}
+
 static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
   (void)m, (void)choice;
   shared_forget(&((watch_t *)o)->shared);
@@ -115,8 +138,9 @@ static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
 void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
   machine_t *m = b->m;
   coverage_t *coverage = m->schedule.coverage;
-  watch_t w = {.observer = {.access = watch_access, .syscall = watch_syscall, .choice = watch_choice}, .result = result};
-  result->point_count = result->pair_count = 0;
+  static watch_t w;
+  w = (watch_t){.observer = {.access = watch_access, .syscall = watch_syscall, .call = watch_call, .choice = watch_choice}, .result = result};
+  result->point_count = result->pair_count = result->thread_count = 0;
   shared_init(&w.shared, m);
   locks_init(&w.locks);
   m->schedule.coverage = NULL;
@@ -129,6 +153,11 @@ void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
     box_run(b, plan);
   }
   m->observer = NULL;
+  for (uint32_t i = 0; i < m->schedule.thread_count; i++) {
+    if (!w.outer[i].count) continue;
+    result->threads[result->thread_count].name = m->schedule.threads[i].name;
+    result->threads[result->thread_count++].kind = kind_of_thread(&w, i);
+  }
   cpu_flush_code(&m->cpu);
   m->schedule.coverage = coverage;
   shared_free(&w.shared);

@@ -94,7 +94,7 @@ typedef struct {
     uint64_t hit;         // counted over all threads, among the contested ones unless there is a delay
     uint64_t delay;
     uint32_t until;       // the thread waits until another one has passed this point; or NO_POINT
-    uint32_t by;          // name of a thread that is likely to do that
+    uint32_t next;        // who runs then: a thread by its name or its kind, or 0
   } alarm[MAX_ALARMS];
 } plan_t;
 
@@ -123,13 +123,14 @@ typedef struct {
   uint64_t *contested;    // by point: only while another thread could run
   bool *armed;            // points at which something may have to happen
 
+  map_t kinds;            // name of a thread to its kind, as far as the profile knows it
   coverage_t *coverage;   // null if nobody wants to know
 
   plan_t plan;
   uint64_t random;
   int64_t lowest, highest;
   uint32_t held, until;   // who waits for another thread to pass which point
-  uint32_t favoured;      // name of the thread that is to run now because of that, or 0
+  uint32_t favoured;      // the thread that is to run now, by name or kind, or 0
   bool passed;            // it has happened just now
   map_t list_index;
 

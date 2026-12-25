@@ -10,6 +10,8 @@
 #include "box.h"
 #include "coverage.h"
 
+#define MOST_KINDS 8
+
 // How often a run met each point: in all, and while another thread could have run.
 typedef struct {
   uint16_t *total, *contested;
@@ -32,7 +34,7 @@ typedef struct {
 
   bool *open;             // by point: the profile found it open
   struct pair {           // a thread waits at `point` until another has passed `until`
-    uint32_t point, until, by, tries;
+    uint32_t point, until, next, tries;
     bool open;
   } *pairs;
   uint32_t pair_count, pair_cap;
@@ -42,7 +44,8 @@ typedef struct {
 
   uint64_t choices;       // in the default order
   hits_t in_order;        // the same
-  uint32_t *tried;        // by point: how many of these hits have been tried as a single switch
+  uint32_t kind[MOST_KINDS], kinds;  // of threads
+  uint32_t *tried;        // by point: how many of the single switches there have been tried
   uint64_t singles, singles_tried;
   uint32_t level, cursor;
   bool open_done;         // the single switches at open points have all been tried
@@ -73,14 +76,15 @@ bool search_step(search_t *s, uint64_t most, failure_t *failure);
 // Shortens a failing schedule until every departure in it is needed.
 void shrink(const search_t *s, failure_t *failure);
 
-// The n-th hit of a point in the default order as a schedule with one forced switch.
+// The n-th hit of a point in the default order as a schedule with one forced switch, to a
+// thread of a certain kind.
 typedef struct {
-  uint32_t point, hit;
+  uint32_t point, hit, next;
 } single_t;
 plan_t single_plan(single_t single);
 
-// Lists them, those at open points first: the first hit of each point, then the second of
-// each, and so on, so that no loop can crowd out the rest.
+// Lists them, those at open points first: the first hit of each point for every kind, then
+// the second of each, and so on, so that no loop can crowd out the rest.
 uint64_t list_singles(const search_t *s, single_t *list, uint64_t most);
 
 #endif

@@ -83,11 +83,22 @@ static void use_points(search_t *s) {
   for (uint32_t i = 0; i < count; i++) {
     s->in_order.total[i] = clip(schedule->totals[i]);
     s->in_order.contested[i] = clip(schedule->contested[i]);
-    s->singles += s->in_order.contested[i];
+    s->singles += (uint64_t)s->in_order.contested[i] * s->kinds;
   }
   hits_raise(&s->most, s->in_order.total, s->in_order.contested);
   s->level = s->cursor = 0;
   s->open_done = false;
+}
+
+static void add_kind(search_t *s, uint32_t thread, uint32_t kind) {
+  uint32_t *known = map_put(&s->b->m->schedule.kinds, thread), i = 0;
+  if (*known) return;
+  *known = kind;
+  while (i < s->kinds && s->kind[i] != kind) i++;
+  if (i < s->kinds || i == MOST_KINDS) return;
+  s->kind[s->kinds++] = kind;
+  if (s->tried) memset(s->tried, 0, s->in_order.points * sizeof *s->tried);  // each switch has one more variant now
+  s->singles_tried = 0;
 }
 
 static bool profile_job(box_t *b, void *context, uint64_t job) {
@@ -109,10 +120,12 @@ static void profile(search_t *s, const plan_t *plans, uint32_t count) {
     for (uint32_t k = 0; k < p->point_count; k++) number[k] = points_add(&s->b->points, p->points[k].page, p->points[k].slot);
     for (uint32_t k = 0; k < p->pair_count; k++) {
       uint32_t first = number[p->pairs[k].first], second = number[p->pairs[k].second];
-      add_pair(s, (struct pair){.point = first, .until = second, .by = p->pairs[k].second_by, .open = p->pairs[k].open});
-      add_pair(s, (struct pair){.point = second, .until = first, .by = p->pairs[k].first_by, .open = p->pairs[k].open});
+      add_pair(s, (struct pair){.point = first, .until = second, .next = p->pairs[k].second_by, .open = p->pairs[k].open});
+      add_pair(s, (struct pair){.point = second, .until = first, .next = p->pairs[k].first_by, .open = p->pairs[k].open});
     }
   }
+  for (uint32_t i = 0; i < count; i++)
+    for (uint32_t k = 0; k < results[i].thread_count; k++) add_kind(s, results[i].threads[k].name, results[i].threads[k].kind);
   if (s->b->points.count > before || !before) use_points(s);
   for (uint32_t i = 0; i < count; i++)
     for (uint32_t k = 0; k < results[i].point_count; k++) {
@@ -127,7 +140,7 @@ static void profile(search_t *s, const plan_t *plans, uint32_t count) {
 // ---- single switches ----
 
 plan_t single_plan(single_t single) {
-  return (plan_t){.alarms = 1, .alarm[0] = {.point = single.point, .hit = single.hit, .until = NO_POINT}};
+  return (plan_t){.alarms = 1, .alarm[0] = {.point = single.point, .hit = single.hit, .until = NO_POINT, .next = single.next}};
 }
 
 uint64_t list_singles(const search_t *s, single_t *list, uint64_t most) {
@@ -137,22 +150,25 @@ uint64_t list_singles(const search_t *s, single_t *list, uint64_t most) {
     if (s->in_order.contested[i] > highest) highest = s->in_order.contested[i];
   for (int open = 1; open >= 0; open--)
     for (uint32_t hit = 1; hit <= highest; hit++)
-      for (uint32_t i = 0; i < s->in_order.points; i++)
-        if (s->open[i] == open && s->in_order.contested[i] >= hit && count < most) list[count++] = (single_t){i, hit};
+      for (uint32_t k = 0; k < s->kinds; k++)
+        for (uint32_t i = 0; i < s->in_order.points && count < most; i++)
+          if (s->open[i] == open && s->in_order.contested[i] >= hit) list[count++] = (single_t){i, hit, s->kind[k]};
   return count;
 }
 
 static bool next_single(search_t *s, single_t *single) {
   while (s->singles_tried < s->singles) {
+    uint32_t hit = s->level / s->kinds + 1, next = s->kind[s->level % s->kinds];
     for (; s->cursor < s->in_order.points; s->cursor++) {
       uint32_t i = s->cursor;
-      if (s->open[i] == s->open_done || s->in_order.contested[i] <= s->level || s->tried[i] > s->level) continue;
-      *single = (single_t){i, ++s->tried[i]};
+      if (s->open[i] == s->open_done || s->in_order.contested[i] < hit || s->tried[i] > s->level) continue;
+      *single = (single_t){i, hit, next};
+      s->tried[i] = s->level + 1;
       s->singles_tried++;
       return true;
     }
     s->cursor = 0;
-    if (s->level++ < UINT16_MAX) continue;
+    if (s->level++ < UINT16_MAX * s->kinds) continue;
     if (s->open_done) return false;
     s->open_done = true;
     s->level = 0;
@@ -207,7 +223,7 @@ static void add_alarms(const search_t *s, const hits_t *hits, uint64_t choices, 
       plan->alarm[i].point = p->point;
       plan->alarm[i].hit = draw_hit(p->point < hits->points ? hits->contested[p->point] : 0, state);
       plan->alarm[i].until = p->until;
-      plan->alarm[i].by = p->by;
+      plan->alarm[i].next = p->next;
       continue;
     }
     if (choices && draw(state, 4) == 0) {

@@ -191,20 +191,47 @@ static uint32_t next_in_order(const uint32_t *runnable, uint32_t n, uint32_t las
   return last != NOBODY && after != NOBODY ? after : first;
 }
 
-static uint32_t random_other(schedule_t *s, const uint32_t *runnable, uint32_t n) {
-  uint32_t others = 0, other[n];
+static uint32_t kind_of(const schedule_t *s, uint32_t name) {
+  const uint32_t *kind = map_get(&s->kinds, name);
+  return kind ? *kind : name;
+}
+
+static uint32_t others_of_kind(const schedule_t *s, const uint32_t *runnable, uint32_t n, uint32_t kind, uint32_t *some) {
+  uint32_t count = 0;
   for (uint32_t i = 0; i < n; i++)
-    if (runnable[i] != s->last) other[others++] = runnable[i];
-  return others ? other[next_random(&s->random) % others] : s->last;
+    if (runnable[i] != s->last && kind_of(s, s->threads[runnable[i]].name) == kind) some[count++] = runnable[i];
+  return count;
+}
+
+// First draws a kind and then a thread of that kind. Otherwise a hundred equal workers would
+// hide the one thread that does something else.
+static uint32_t random_other(schedule_t *s, const uint32_t *runnable, uint32_t n) {
+  uint32_t kinds = 0, kind[n], some[n];
+  for (uint32_t i = 0; i < n; i++) {
+    if (runnable[i] == s->last) continue;
+    uint32_t k = 0, own = kind_of(s, s->threads[runnable[i]].name);
+    while (k < kinds && kind[k] != own) k++;
+    if (k == kinds) kind[kinds++] = own;
+  }
+  if (!kinds) return s->last;
+  uint32_t count = others_of_kind(s, runnable, n, kind[next_random(&s->random) % kinds], some);
+  return some[next_random(&s->random) % count];
+}
+
+static uint32_t find_wanted(const schedule_t *s, const uint32_t *runnable, uint32_t n) {
+  uint32_t some[n], wanted = s->passed ? s->threads[s->held].name : s->favoured;
+  for (uint32_t i = 0; i < n; i++)
+    if (s->threads[runnable[i]].name == wanted) return runnable[i];
+  uint32_t count = wanted && !s->passed ? others_of_kind(s, runnable, n, kind_of(s, wanted), some) : 0;
+  return count ? next_in_order(some, count, s->last) : NOBODY;
 }
 
 static uint32_t follow_rule(schedule_t *s, const uint32_t *runnable, uint32_t n, enum why why, bool gives_way, uint32_t dull) {
-  uint32_t wanted = s->passed ? s->threads[s->held].name : s->favoured;
-  for (uint32_t i = 0; wanted && i < n; i++) {
-    if (s->threads[runnable[i]].name != wanted) continue;
-    if (gives_way && runnable[i] != s->held) s->threads[s->last].priority = --s->lowest;
-    s->threads[runnable[i]].priority = ++s->highest;
-    return runnable[i];
+  uint32_t found = find_wanted(s, runnable, n);
+  if (found != NOBODY) {
+    if (gives_way && found != s->held) s->threads[s->last].priority = --s->lowest;
+    s->threads[found].priority = ++s->highest;
+    return found;
   }
   for (uint32_t i = 0; i < s->plan.alarms; i++)
     if (s->plan.alarm[i].point == NO_POINT && s->plan.alarm[i].hit == s->choices) return random_other(s, runnable, n);
@@ -330,10 +357,10 @@ static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, 
       if (s->plan.alarm[i].point != point) continue;
       if (s->plan.alarm[i].delay ? s->plan.alarm[i].hit != total : s->plan.alarm[i].hit != contested || s->runnable < 2) continue;
       *delay = s->plan.alarm[i].delay;
+      s->favoured = s->plan.alarm[i].next;
       if (s->plan.alarm[i].until != NO_POINT && s->held == NOBODY) {
         s->held = self;
         s->until = s->plan.alarm[i].until;
-        s->favoured = s->plan.alarm[i].by;
       }
       return true;
     }

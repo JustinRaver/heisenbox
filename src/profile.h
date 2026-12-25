@@ -12,7 +12,10 @@
 // same memory with them, one after the other, and at least one of them changed it. The pair is
 // open if the threads did not hold a common lock then, and could have come in the other order.
 typedef struct {
-  uint32_t point_count, pair_count;
+  uint32_t point_count, pair_count, thread_count;
+  struct {
+    uint32_t name, kind;  // threads that run the same start function are of one kind
+  } threads[MAX_THREADS];
   struct {
     uint64_t page;
     uint32_t slot, hits;
