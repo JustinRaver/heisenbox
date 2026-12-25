@@ -24,9 +24,10 @@ typedef struct {
 typedef struct {
   uint32_t thread, age, block;
   uint64_t order, va;
+  uint8_t size;  // 0 if unknown
 } address_t;
 
-static address_t address_of(const entry_t *e) { return (address_t){.thread = e->thread, .age = e->age, .block = e->block, .order = e->order, .va = e->access.va}; }
+static address_t address_of(const entry_t *e) { return (address_t){.thread = e->thread, .age = e->age, .block = e->block, .order = e->order, .va = e->access.va, .size = e->access.size}; }
 
 static int32_t process_of(const telling_t *t, uint32_t thread) { return t->n->threads[thread].process; }
 
@@ -108,7 +109,7 @@ static bool name_stack_memory(const telling_t *t, const address_t *a, char *out,
 }
 
 static void name_memory(telling_t *t, const address_t *a, char *out, size_t size) {
-  if (name_variable(t->n, a->thread, a->age, a->va, out, size) || name_block(t, a->block, a->va, out, size) ||
+  if (name_variable(t->n, a->thread, a->age, a->va, a->size, out, size) || name_block(t, a->block, a->va, out, size) ||
       name_shared_file(t, a, out, size) || name_stack_memory(t, a, out, size))
     return;
   snprintf(out, size, "0x%llx", (unsigned long long)a->va);
@@ -116,7 +117,7 @@ static void name_memory(telling_t *t, const address_t *a, char *out, size_t size
 
 static void name_target(telling_t *t, const entry_t *e, uint64_t value, uint32_t block, char *out, size_t size) {
   bool address = e->access.size == 8 && value % 8 == 0;
-  if (!address || (!name_variable(t->n, e->thread, e->age, value, out, size) && !name_block(t, block, value, out, size))) *out = 0;
+  if (!address || (!name_variable(t->n, e->thread, e->age, value, 0, out, size) && !name_block(t, block, value, out, size))) *out = 0;
 }
 
 // ---- choosing what to tell ----

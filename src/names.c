@@ -1,7 +1,5 @@
 #include "names.h"
 
-#include <stdio.h>
-
 // Lets the agent of the guest send a file, starting from the snapshot.
 text_t fetch_file(box_t *b, const char *path) {
   machine_t *m = b->m;
@@ -192,21 +190,17 @@ trace_t name_stack(const names_t *n, uint32_t thread, uint32_t age, uint64_t pc,
 
 // Data has the same distance to code in memory as in the file, so code tells where it is. Returns the
 // symbols and the address that the linker gave to the first byte of the mapping, or null.
-static const symbols_t *symbols_of(const names_t *n, const mapping_t *a, uint64_t *address) {
-  const symbols_t *symbols = a->code && a->path < n->files->count ? n->files->list[a->path].symbols : NULL;
+static symbols_t *symbols_of(const names_t *n, const mapping_t *a, uint64_t *address) {
+  symbols_t *symbols = a->code && a->path < n->files->count ? n->files->list[a->path].symbols : NULL;
   return symbols && symbols_code_address(symbols, a->offset, address) ? symbols : NULL;
 }
 
-bool name_variable(const names_t *n, uint32_t thread, uint32_t age, uint64_t va, char *out, size_t size) {
+bool name_variable(const names_t *n, uint32_t thread, uint32_t age, uint64_t va, uint64_t bytes, char *out, size_t size) {
   mappings_t w = {n, thread, age};
   for (const mapping_t *a; (a = next_mapping(&w));) {
-    const char *name;
-    uint64_t address, offset, length;
-    const symbols_t *symbols = symbols_of(n, a, &address);
-    if (!symbols || !symbols_object(symbols, va - a->start + address, &name, &offset, &length)) continue;
-    if (offset) snprintf(out, size, "%s+%llu", name, (unsigned long long)offset);
-    else snprintf(out, size, "%s", name);
-    return true;
+    uint64_t address;
+    symbols_t *symbols = symbols_of(n, a, &address);
+    if (symbols && symbols_describe(symbols, va - a->start + address, bytes, out, size)) return true;
   }
   return false;
 }

@@ -240,9 +240,15 @@ to which variable, and each sentence of a story can be compared with the program
 ### Names
 
 Names of functions, variables and source lines come from the symbol table and from DWARF 2 to 5
-in the files that the program has mapped (`src/symbols.c`, `src/inlines.c`), including functions
-that the compiler has inlined, debug information that is compressed (`src/inflate.c`), and the
-encoded names of C++ and Rust (`src/demangle.c`). These readers treat the files as hostile.
+in the files that the program has mapped (`src/symbols.c`, `src/dwarf.c`), including functions
+that the compiler has inlined (`src/inlines.c`), debug information that is compressed
+(`src/inflate.c`), and the encoded names of C++ and Rust (`src/demangle.c`). These readers treat the
+files as hostile.
+
+A variable with a structure or an array in it is named down to the member or element that has all the
+bytes of the access: `queue.items[2].id` (`src/fields.c`). Where that is not certain, the name ends and
+an offset follows, as in `box.mutex+4`: at a union, at bit-fields, at members that belong to the
+library, at the strings, slices and maps of Go, and in Rust.
 
 Most accesses happen inside of libraries. The story names the line of the program that led there,
 followed by the library function: `main.c:31 replace, in free`.
@@ -294,7 +300,7 @@ tail calls of WebAssembly 3 and is about half as fast there.
 - each of several programs with many schedules, each schedule twice: once with a cold and once
   with a warm instruction cache, and a third time from the list that the first run wrote down.
   The state of the whole machine must be the same,
-- the symbol readers with 68,000 damaged files,
+- the symbol readers with 100,000 damaged files,
 - small programs with known faults, whose whole story is checked,
 - the stories of random programs that know the truth about themselves, and the lines of Python
   programs (see above),

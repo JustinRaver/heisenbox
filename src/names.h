@@ -74,8 +74,9 @@ trace_t name_stack(const names_t *n, uint32_t thread, uint32_t age, uint64_t pc,
 void free_frame(frame_t *f);
 void free_trace(trace_t *t);
 
-// The variable of a program that contains this address. False if there is none.
-bool name_variable(const names_t *n, uint32_t thread, uint32_t age, uint64_t va, char *out, size_t size);
+// The variable of a program, and the part of it, that has these bytes; for a pointer, `bytes` is 0. False if no
+// variable contains the address.
+bool name_variable(const names_t *n, uint32_t thread, uint32_t age, uint64_t va, uint64_t bytes, char *out, size_t size);
 
 // Where the variable with this name is in the memory of the thread. False if there is none.
 bool name_object(const names_t *n, uint32_t thread, uint32_t age, const char *name, uint64_t *va);
