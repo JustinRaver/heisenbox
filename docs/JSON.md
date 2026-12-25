@@ -85,7 +85,7 @@ A step can have `place` (a string such as `counter.c:9 spend`) and `stack` (an a
 | `system-call` | the thread called the kernel | `call`: string with name, arguments and result |
 | `stop` | the thread was stopped | `reason`: `forced`, `passed-over`, `woke-another`, `yield` or `tick`; `delay_ns`: time that passes at once |
 | `continue` | the thread goes on | none |
-| `skipped` | accesses that are not shown | `count`: number; `memory`: string |
+| `skipped` | accesses that are not shown | `count`: number; `memory`: string, the names of all the memory that they used, separated by `, ` |
 | `line` | the thread begins a line of Python | `script`: which line; `source`: its text, null if the file cannot be read; `passing_run_goes_on`: see below |
 | `skipped-lines` | lines of Python that are not shown | `count`: number |
 

@@ -352,6 +352,45 @@ static bool is_overwritten(const telling_t *t, const pause_t *p, uint64_t entry)
   return false;
 }
 
+static bool is_listed(const char *list, const char *name) {
+  size_t length = strlen(name);
+  for (const char *at = list; (at = strstr(at, name)); at++)
+    if ((at == list || at[-1] == ' ') && (!at[length] || at[length] == ',')) return true;
+  return false;
+}
+
+static bool is_shown(const telling_t *t, const pause_t *p, uint64_t entry) {
+  const entry_t *e = entry_at(t->w, entry);
+  return e->thread != p->thread && touches(e, p) && !is_overwritten(t, p, entry);
+}
+
+// Names what the skipped uses have used, because they can be uses of neighbours. From the same address on, few
+// different sizes are possible, so most names are known after the first uses.
+static void name_skipped(telling_t *t, const pause_t *p, uint64_t last_write, char *out, size_t size) {
+  enum { MOST_PLACES = 32 };
+  static const char more[] = ", ...";
+  address_t places[MOST_PLACES];
+  size_t used = 0, count = 0;
+  for (uint64_t i = p->from; i < p->to; i++) {
+    if (i == last_write || !is_shown(t, p, i)) continue;
+    address_t a = address_of(entry_at(t->w, i));
+    bool known = false;
+    for (size_t j = 0; j < count && !known; j++)
+      known = places[j].va == a.va && places[j].size == a.size && places[j].block == a.block && places[j].thread == a.thread;
+    if (known) continue;
+    char name[sizeof((step_t *)0)->memory];
+    name_memory(t, &a, name, sizeof name - strlen(more));
+    size_t length = strlen(name) + (used ? 2 : 0);
+    if (count == MOST_PLACES || used + length + sizeof more > size) {
+      memcpy(out + used, more, sizeof more);
+      return;
+    }
+    places[count++] = a;
+    if (used && is_listed(out, name)) continue;
+    used += (size_t)snprintf(out + used, size - used, "%s%s", used ? ", " : "", name);
+  }
+}
+
 // Tells what everybody did to one piece of memory around a pause.
 static void tell_conflict(telling_t *t, const pause_t *p) {
   const watch_t *w = t->w;
@@ -364,20 +403,18 @@ static void tell_conflict(telling_t *t, const pause_t *p) {
   uint64_t last_write = NONE;
   uint32_t total = 0, shown = 0;
   for (uint64_t i = p->from; i < p->to; i++) {
-    const entry_t *e = entry_at(w, i);
-    if (e->thread == p->thread || !touches(e, p) || is_overwritten(t, p, i)) continue;
-    if (writes(e)) last_write = i;
+    if (!is_shown(t, p, i)) continue;
+    if (writes(entry_at(w, i))) last_write = i;
     total++;
   }
   for (uint64_t i = p->from; i < p->to; i++) {
     const entry_t *e = entry_at(w, i);
-    if (e->thread == p->thread || !touches(e, p) || is_overwritten(t, p, i)) continue;
+    if (!is_shown(t, p, i)) continue;
     if (total <= 4 || i == last_write) {
       tell_access(t, e);
     } else if (!shown++) {
       step_t *skipped = tell(t, e->order, (step_t){.kind = STEP_SKIPPED, .thread = e->thread, .skipped = total - (last_write != NONE)});
-      address_t address = address_of(e);
-      if (skipped) name_memory(t, &address, skipped->memory, sizeof skipped->memory);
+      if (skipped) name_skipped(t, p, last_write, skipped->memory, sizeof skipped->memory);
     }
   }
 }

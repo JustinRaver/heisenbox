@@ -5,7 +5,7 @@
 
 enum {
   TAG_ARRAY = 0x01, TAG_CLASS = 0x02, TAG_MEMBER = 0x0d, TAG_POINTER = 0x0f, TAG_REFERENCE = 0x10, TAG_STRUCTURE = 0x13,
-  TAG_TYPEDEF = 0x16, TAG_INHERITANCE = 0x1c, TAG_SUBRANGE = 0x21, TAG_CONST = 0x26, TAG_PACKED = 0x2d,
+  TAG_TYPEDEF = 0x16, TAG_UNION = 0x17, TAG_INHERITANCE = 0x1c, TAG_SUBRANGE = 0x21, TAG_CONST = 0x26, TAG_PACKED = 0x2d,
   TAG_VARIABLE = 0x34, TAG_VOLATILE = 0x35, TAG_RESTRICT = 0x37, TAG_SHARED = 0x40, TAG_RVALUE_REFERENCE = 0x42,
   TAG_TEMPLATE_ALIAS = 0x43, TAG_ATOMIC = 0x47, TAG_IMMUTABLE = 0x4b
 };
@@ -18,7 +18,7 @@ enum {
 enum { GO_STRUCT = 25 };
 
 // Types can be nested without end in a damaged file. People stop far earlier.
-enum { DEEPEST_TYPE = 64, MOST_DIMENSIONS = 8 };
+enum { DEEPEST_TYPE = 64, DEEPEST_CLASS = 16, MOST_DIMENSIONS = 8, LONGEST_SYMBOL = 4096 };
 
 // What one search may read, in bytes; each entry counts as a few more, because it may have only one. Entries can
 // point at each other in any way. The search for a field reads the members of a few structures.
@@ -115,6 +115,8 @@ fields_t *fields_open(dwarf_t *dwarf) {
   f->dwarf = dwarf;
   for (size_t i = 0; i < dwarf->units.count; i++)
     if (is_described(dwarf->units.list[i].language)) collect_unit(f, &dwarf->units.list[i]);
+  // One of several descriptions could be missing, and then nobody would notice that they disagree.
+  if (f->out_of_memory) f->variables.count = 0;
   if (f->variables.count) qsort(f->variables.list, f->variables.count, sizeof *f->variables.list, by_address);
   return f;
 }
@@ -200,9 +202,17 @@ typedef struct {
   uint64_t total;
 } shape_t;
 
+// Compilers describe a vector of truth values like one of bytes, but it has only one bit for each.
+static bool may_have_bits(fields_t *f, const entry_t *array) {
+  entry_t element;
+  uint64_t size;
+  return dwarf_flag(array->die.values[GNU_VECTOR]) &&
+         !(read_type(f, type_of(array), &element) && dwarf_constant(element.die.values[BYTE_SIZE], &size) && size > 1);
+}
+
 static bool read_shape(fields_t *f, entry_t *array, shape_t *out) {
   *out = (shape_t){.total = 1};
-  if (array->die.values[STRIDE].form) return false;
+  if (array->die.values[STRIDE].form || may_have_bits(f, array)) return false;
   die_t die;
   while (next_child(f, array, &die)) {
     if (!die.tag) return out->dimensions;
@@ -239,6 +249,7 @@ typedef struct {
   uint64_t type;
   const char *name;     // null if it has none
   bool nameable;
+  bool inherited;       // it is a base class
 } member_t;
 
 static bool constant_or(value_t v, uint64_t otherwise, uint64_t *out) {
@@ -296,8 +307,11 @@ static bool is_reserved(const char *name) {
   return name[0] == '_' && (name[1] == '_' || (name[1] >= 'A' && name[1] <= 'Z'));
 }
 
-// Finds the one member that has all the bytes, by its own name or without one. False if there is none, or any doubt.
-static bool find_member(fields_t *f, entry_t *structure, uint64_t offset, uint64_t size, member_t *out) {
+static bool has_member_at(fields_t *f, uint64_t type, uint64_t offset, uint64_t size, int depth);
+
+// Finds the one member that has all the bytes, by its own name or without one, or the base class that has it. False if
+// there is none, or any doubt.
+static bool find_member(fields_t *f, entry_t *structure, uint64_t offset, uint64_t size, int depth, member_t *out) {
   uint64_t end = offset + size, whole = 0;
   int members = 0, bases = 0;
   member_t base = {0};
@@ -318,7 +332,8 @@ static bool find_member(fields_t *f, entry_t *structure, uint64_t offset, uint64
     if (m.start >= end || m.end <= offset) continue;
     bool holds = m.start <= offset && m.end >= end && !die.values[BIT_SIZE].form;
     if (inherited) {
-      if (holds) bases++, base = m;
+      // Other things can lie in the unused end of a base class, and an empty one seems to have a byte.
+      if (holds && has_member_at(f, m.type, offset - m.start, size, depth)) bases++, base = m, base.inherited = true;
       continue;
     }
     if (!holds || m.end > whole || members++) return false;
@@ -328,10 +343,43 @@ static bool find_member(fields_t *f, entry_t *structure, uint64_t offset, uint64
     *out = m;
   }
   if (members) return out->nameable;
-  // A member can lie in the unused end of a base class, so that both seem to have its bytes. An empty base class
-  // seems to have a byte, too.
   *out = base;
   return bases == 1;
+}
+
+static bool has_member_at(fields_t *f, uint64_t type, uint64_t offset, uint64_t size, int depth) {
+  entry_t e;
+  member_t m;
+  return depth && read_type(f, type, &e) && is_structure(e.die.tag) && find_member(f, &e, offset, size, depth - 1, &m);
+}
+
+// How many things in the class and its base classes have this name. More than one also if that cannot be told.
+static int count_named(fields_t *f, uint64_t type, const char *name, int depth) {
+  entry_t e;
+  die_t die;
+  if (!depth || !read_type(f, type, &e) || !(is_structure(e.die.tag) || e.die.tag == TAG_UNION)) return 2;
+  for (int found = 0; found < 2;) {
+    if (!next_child(f, &e, &die)) return 2;
+    if (!die.tag) return found;
+    const char *own = dwarf_string(f->dwarf, e.unit, die.values[NAME]);
+    if (own) found += !strcmp(own, name);
+    else if (die.tag == TAG_INHERITANCE || die.tag == TAG_MEMBER)
+      found += count_named(f, dwarf_reference(e.unit, die.values[TYPE]), name, depth - 1);
+  }
+  return 2;
+}
+
+// Whether the last member is an array that has as many elements as the object has room for.
+static bool has_open_end(fields_t *f, uint64_t type) {
+  entry_t e;
+  die_t die;
+  uint64_t last = NOWHERE;
+  if (!read_type(f, type, &e) || !is_structure(e.die.tag)) return false;
+  do {
+    if (!next_child(f, &e, &die)) return false;
+    if (die.tag == TAG_MEMBER) last = dwarf_reference(e.unit, die.values[TYPE]);
+  } while (die.tag);
+  return read_type(f, last, &e) && e.die.tag == TAG_ARRAY && !size_of(f, last);
 }
 
 // ---- the way to the bytes ----
@@ -341,6 +389,7 @@ typedef struct {
   uint64_t type, offset, size;  // where the bytes are in this type
   bool pointer;                 // the size is not known; then it is 1 here
   bool nameless;                // the type belongs to a member without a name
+  uint64_t heir;                // the class that has inherited this one, or NOWHERE
   field_t *out;
   size_t used;
   bool full;
@@ -370,7 +419,13 @@ static bool enter_structure(walk_t *w, entry_t *e) {
   if (dwarf_flag(e->die.values[DECLARATION]) || (e->unit->language == LANG_GO && !is_own_structure_of_go(e, name)))
     return false;
   member_t m;
-  if (!find_member(w->fields, e, w->offset, w->size, &m)) return false;
+  if (!find_member(w->fields, e, w->offset, w->size, DEEPEST_CLASS, &m)) return false;
+  if (m.inherited && w->heir == NOWHERE) w->heir = w->type;
+  if (m.name) {
+    // In C++ the name alone would mean the member of the class that inherits, if it has one of that name, too.
+    if (w->heir != NOWHERE && count_named(w->fields, w->heir, m.name, DEEPEST_CLASS) != 1) return false;
+    w->heir = NOWHERE;
+  }
   w->offset -= m.start;
   w->type = m.type;
   w->nameless = !m.name;
@@ -411,45 +466,78 @@ static void walk(walk_t *w) {
 
 // ---- the interface ----
 
-// The type and the name of a variable. Some entries leave them to another one that they refer to.
-static bool read_variable(fields_t *f, uint64_t die, uint64_t *type, const char **name) {
-  const char *linkage = NULL, *plain = NULL;
+// Whether the number that begins at `at` in an encoded name begins there, and not earlier. The name of an unnamed
+// namespace ends with a digit.
+static bool begins_number(const char *symbol, const char *at) {
+  static const char unnamed[] = "_GLOBAL__N_1";
+  size_t before = (size_t)(at - symbol), length = sizeof unnamed - 1;
+  return !strchr("0123456789", at[-1]) || (before >= length && !memcmp(at - length, unnamed, length));
+}
+
+// Whether the symbol belongs to a variable with these names. If not, it is an alias with another type, or an object
+// that has replaced the variable. GCC numbers the static variables of functions (`calls.0`), clang puts the
+// function in front (`step.calls`), and in C++ the length stands before each part (`_ZZ4stepvE5calls`).
+static bool is_symbol_of(const char *symbol, const char *linkage, const char *plain) {
+  const char *name = linkage && *linkage ? linkage : plain;
+  if (!name || !*name || strnlen(symbol, LONGEST_SYMBOL) == LONGEST_SYMBOL) return false;
+  size_t length = strlen(name);
+  char number[24];
+  size_t digits = (size_t)snprintf(number, sizeof number, "%zu", length);
+  bool encoded = !strncmp(symbol, "_Z", 2);
+  for (const char *at = symbol; (at = strstr(at, name)); at++) {
+    size_t before = (size_t)(at - symbol);
+    char behind = at[length];
+    if ((!before || (at[-1] == '.' && name == plain)) && (!behind || behind == '.' || behind == '@')) return true;
+    if (encoded && name == plain && before > digits && !memcmp(at - digits, number, digits) &&
+        begins_number(symbol, at - digits)) return true;
+  }
+  return false;
+}
+
+// Compilers number the pieces of a variable that they have taken apart.
+static bool has_number(const char *symbol) {
+  const char *dot = strrchr(symbol, '.');
+  return dot && dot > symbol && dot[1] && !dot[1 + strspn(dot + 1, "0123456789")];
+}
+
+// The type and the names of a variable. Some entries leave them to another one that they refer to.
+static bool read_variable(fields_t *f, uint64_t die, uint64_t *type, const char **linkage, const char **plain) {
+  *linkage = *plain = NULL;
   *type = NOWHERE;
   for (int step = 0; step < DEEPEST_ORIGIN; step++) {
     entry_t e;
     if (!read_entry(f, die, &e)) break;
     if (!is_described(e.unit->language)) return false;
     if (*type == NOWHERE) *type = type_of(&e);
-    if (!linkage) linkage = dwarf_string(f->dwarf, e.unit, e.die.values[LINKAGE_NAME]);
-    if (!plain) plain = dwarf_string(f->dwarf, e.unit, e.die.values[NAME]);
+    if (!*linkage) *linkage = dwarf_string(f->dwarf, e.unit, e.die.values[LINKAGE_NAME]);
+    if (!*plain) *plain = dwarf_string(f->dwarf, e.unit, e.die.values[NAME]);
     die = dwarf_reference(e.unit, e.die.values[e.die.values[ORIGIN].form ? ORIGIN : SPECIFICATION]);
   }
-  *name = linkage && *linkage ? linkage : plain;
   return *type != NOWHERE;
 }
 
 static bool describe(fields_t *f, const variable_t *v, const memory_t *m, field_t *out) {
   uint64_t type, offset = m->address - m->start, size = m->size ? m->size : 1;
-  const char *name;
+  const char *linkage, *plain;
   *out = (field_t){0};
-  if (!read_variable(f, v->die, &type, &name)) return false;
-  if (v->size) {
-    if (!name || !*name || !within(offset, size, v->size)) return false;
-    out->variable = name;
-    offset = after(offset, v->offset);
-  }
-  // An object that is smaller than the type is something else, whatever stands at its address.
+  if (!read_variable(f, v->die, &type, &linkage, &plain) || !is_symbol_of(m->symbol, linkage, plain)) return false;
   uint64_t known = size_of(f, type);
-  if (!within(offset, size, known) || (!v->size && known > m->length)) return false;
+  if (v->size) {
+    if (!has_number(m->symbol) || !within(offset, size, v->size)) return false;
+    out->piece = true;
+    offset = after(offset, v->offset);
+  } else if (known != m->length && (known > m->length || !has_open_end(f, type))) {
+    return false;  // an object of another size has replaced the variable
+  }
+  if (!within(offset, size, known)) return false;
   out->rest = offset;
-  walk_t w = {.fields = f, .type = type, .offset = offset, .size = size, .pointer = !m->size, .out = out};
+  walk_t w = {.fields = f, .type = type, .offset = offset, .size = size, .pointer = !m->size, .heir = NOWHERE, .out = out};
   walk(&w);
   return !w.full;
 }
 
 static bool same_field(const field_t *a, const field_t *b) {
-  bool same_variable = a->variable && b->variable ? !strcmp(a->variable, b->variable) : a->variable == b->variable;
-  return same_variable && a->rest == b->rest && !strcmp(a->path, b->path);
+  return a->piece == b->piece && a->rest == b->rest && !strcmp(a->path, b->path);
 }
 
 bool fields_find(fields_t *f, const memory_t *m, field_t *out) {

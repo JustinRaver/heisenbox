@@ -746,11 +746,13 @@ static bool write_name(char *out, size_t room, const char *name, const char *pat
   return length >= 0 && (size_t)length < room;
 }
 
-static bool write_field(char *out, size_t room, const char *name, const field_t *field) {
-  char *pretty = field->variable ? demangle(field->variable) : NULL;
-  if (field->variable) name = pretty ? pretty : field->variable;
-  bool fits = write_name(out, room, name, field->path, field->rest);
+static bool write_field(char *out, size_t room, const char *name, const char *symbol, const field_t *field) {
+  if (!field->piece) return write_name(out, room, name, field->path, field->rest);
+  char *variable = strndup(symbol, (size_t)(strrchr(symbol, '.') - symbol));
+  char *pretty = variable ? demangle(variable) : NULL;
+  bool fits = variable && write_name(out, room, pretty ? pretty : variable, field->path, field->rest);
   free(pretty);
+  free(variable);
   return fits;
 }
 
@@ -760,9 +762,10 @@ bool symbols_describe(symbols_t *s, uint64_t address, uint64_t size, char *out, 
   uint64_t offset, length;
   field_t field;
   if (!symbols_object(s, address, &name, &offset, &length)) return false;
+  const char *symbol = s->object_names.list[spans_find(&s->objects, address)->item].raw;
   if (!s->fields && entries_of(s)) s->fields = fields_open(s->dwarf);
-  if (s->fields && fields_find(s->fields, &(memory_t){address - offset, length, address, size}, &field) &&
-      write_field(out, room, name, &field))
+  if (s->fields && fields_find(s->fields, &(memory_t){symbol, address - offset, length, address, size}, &field) &&
+      write_field(out, room, name, symbol, &field))
     return true;
   // The beginning of a name must not look like another one.
   if (!write_name(out, room, name, "", offset) && room > sizeof cut) memcpy(out + room - sizeof cut, cut, sizeof cut);

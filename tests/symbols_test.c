@@ -309,8 +309,8 @@ static void test_fields5(symbols_t *s) {
   check_field(s, "sums.0", 4, 4, "sums.total+4");
   check_field(s, "sums.1", 0, 4, "sums.count");
   check_field(s, "sums.1", 0, 0, "sums.count");
-  check_field(s, "add.counter.0", 0, 4, "counter.calls");
-  check_field(s, "add.counter.2", 0, 2, "counter.most.y");
+  check_field(s, "add.counter.0", 0, 4, "add.counter.calls");
+  check_field(s, "add.counter.2", 0, 2, "add.counter.most.y");
 }
 
 static void test_fields_cpp(symbols_t *s) {
@@ -926,7 +926,7 @@ static void test_made_entries(writer_t *elf) {
 // ---- variables and types put together here ----
 
 enum { UNIT = 1, VARIABLE, UNTYPED, NUMBER, STRUCTURE, MEMBER, NAMELESS, ARRAY, COUNTED, BOUNDED, FROM_ONE, STRIDED,
-       ALIAS, OLD_BITS, OLD_MEMBER, GO_TYPE, DECLARED, DEFINED, STATIC };
+       ALIAS, OLD_BITS, OLD_MEMBER, GO_TYPE, DECLARED, DEFINED, STATIC, VECTOR, UNCOUNTED };
 
 static void field_abbreviations(writer_t *w) {
   ABBREVIATION(w, UNIT, 0x11, true, 0x13, 0x05, 0x73, 0x17);                         // language, addr_base
@@ -948,6 +948,8 @@ static void field_abbreviations(writer_t *w) {
   ABBREVIATION(w, DECLARED, 0x34, false, 0x6e, 0x08, 0x49, 0x13, 0x3c, 0x19);        // linkage_name, type, declaration
   ABBREVIATION(w, DEFINED, 0x34, false, 0x47, 0x13, 0x02, 0x18);                     // specification, location
   ABBREVIATION(w, STATIC, 0x0d, false, 0x03, 0x08, 0x49, 0x13, 0x3f, 0x19);          // name, type, external
+  ABBREVIATION(w, VECTOR, 0x01, true, 0x49, 0x13, 0x2107, 0x19);                     // type, GNU_vector
+  ABBREVIATION(w, UNCOUNTED, 0x21, false);
   put(w, 0, 1);
 }
 
@@ -1002,6 +1004,7 @@ static size_t alias_type(fields_program_t *p, size_t type) {
 
 static uint64_t object(fields_program_t *p, const char *symbol, uint64_t size) {
   uint64_t address = 0x1000 + 0x40 * p->symbol_count;
+  CHECK(p->symbol_count < sizeof p->symbols / sizeof *p->symbols, "too many symbols");
   p->symbols[p->symbol_count++] = (symbol_t){symbol, address, size, GLOBAL_OBJECT, 1};
   return address;
 }
@@ -1014,8 +1017,8 @@ static void variable_at(fields_program_t *p, const char *name, size_t type, uint
   put(&p->info, address, 8);
 }
 
-static void variable(fields_program_t *p, const char *name, size_t type) {
-  variable_at(p, name, type, object(p, name, 0x20));
+static void variable(fields_program_t *p, const char *name, size_t type, uint64_t size) {
+  variable_at(p, name, type, object(p, name, size));
 }
 
 static size_t begin_fields(fields_program_t *p, unsigned language) {
@@ -1071,7 +1074,7 @@ static void made_locations(fields_program_t *p, size_t pair) {
   BYTES(w, 0x93, 4);
   BYTES(w, 0x30, 0x9f, 0x93, 4);  // what is no address ends the list
 
-  uint64_t defined = object(p, "defined", 8);
+  uint64_t defined = object(p, "_ZN4shop4pairE", 8);
   size_t declaration = entry(p, DECLARED);
   STRINGS(w, "_ZN4shop4pairE");
   put(w, pair, 4);
@@ -1093,19 +1096,19 @@ static void made_types(fields_program_t *p) {
   size_t itself = structure_type(p, 16);
   member(p, "inner", itself, 0);
   end_children(p);
-  variable(p, "holds_itself", itself);
+  variable(p, "holds_itself", itself, 16);
   size_t shifted = structure_type(p, 16);
   member(p, "x", four, 0);
   member(p, NULL, shifted, 4);
   end_children(p);
-  variable(p, "holds_itself_unnamed", shifted);
+  variable(p, "holds_itself_unnamed", shifted, 16);
   size_t circle = alias_type(p, 0);
   size_t other = alias_type(p, circle);
   set(w, p->unit + circle + 1, other, 4);
-  variable(p, "alias_of_itself", circle);
+  variable(p, "alias_of_itself", circle, 8);
   size_t array = array_type(p, four, 4);
   set(w, p->unit + array + 1, array, 4);
-  variable(p, "array_of_itself", array);
+  variable(p, "array_of_itself", array, 16);
 
   size_t deep = pair;
   for (int i = 0; i < 1000; i++) {
@@ -1114,7 +1117,7 @@ static void made_types(fields_program_t *p) {
     end_children(p);
     deep = outer;
   }
-  variable(p, "deep", deep);
+  variable(p, "deep", deep, 8);
 
   size_t strange = structure_type(p, 32);
   member(p, "empty", nothing, 4);
@@ -1128,35 +1131,35 @@ static void made_types(fields_program_t *p) {
   STRINGS(w, "common");
   put(w, four, 4);
   end_children(p);
-  variable(p, "strange", strange);
+  variable(p, "strange", strange, 32);
 
-  variable(p, "no_elements", array_type(p, four, 0));
-  variable(p, "elements_of_nothing", array_type(p, nothing, 8));
-  variable(p, "too_many", array_type(p, four, UINT64_MAX / 2));
+  variable(p, "no_elements", array_type(p, four, 0), 8);
+  variable(p, "elements_of_nothing", array_type(p, nothing, 8), 8);
+  variable(p, "too_many", array_type(p, four, UINT64_MAX / 2), 8);
   size_t bounded = entry(p, ARRAY);
   put(w, four, 4);
   entry(p, BOUNDED);
   put(w, UINT64_MAX, 8);
   end_children(p);
-  variable(p, "without_end", bounded);
+  variable(p, "without_end", bounded, 8);
   size_t from_one = entry(p, ARRAY);
   put(w, four, 4);
   entry(p, FROM_ONE);
   BYTES(w, 1, 4);
   end_children(p);
-  variable(p, "from_one", from_one);
+  variable(p, "from_one", from_one, 16);
   size_t strided = entry(p, STRIDED);
   put(w, four, 4);
   put(w, 0, 1);
   entry(p, COUNTED);
   put_uleb(w, 4);
   end_children(p);
-  variable(p, "strided", strided);
+  variable(p, "strided", strided, 16);
   size_t flat = entry(p, ARRAY);
   put(w, four, 4);
-  for (int i = 0; i < 9; i++) entry(p, COUNTED), put_uleb(w, 1);
+  for (int i = 0; i < 9; i++) entry(p, COUNTED), put_uleb(w, i ? 1 : 2);
   end_children(p);
-  variable(p, "nine_dimensions", flat);
+  variable(p, "nine_dimensions", flat, 8);
 
   // As compilers wrote them until version 3: the bits are counted from the highest one of 4 bytes.
   size_t one = number_type(p, 1), old = structure_type(p, 8);
@@ -1169,20 +1172,57 @@ static void made_types(fields_program_t *p) {
   put(w, one, 4);
   BYTES(w, 2, 0x23, 1);
   end_children(p);
-  variable(p, "old", old);
+  variable(p, "old", old, 8);
+
+  // The first vector has eight truth values of one bit each.
+  size_t vectors[2];
+  for (int i = 0; i < 2; i++) {
+    vectors[i] = entry(p, VECTOR);
+    put(w, i ? four : one, 4);
+    entry(p, COUNTED);
+    put_uleb(w, i ? 2 : 8);
+    end_children(p);
+  }
+  size_t masked = structure_type(p, 16);
+  member(p, "mask", vectors[0], 0);
+  member(p, "last", four, 4);
+  member(p, "values", vectors[1], 8);
+  end_children(p);
+  variable(p, "masked", masked, 16);
+
+  // The object has room for four more numbers.
+  size_t more = entry(p, ARRAY);
+  put(w, four, 4);
+  entry(p, UNCOUNTED);
+  end_children(p);
+  size_t open = structure_type(p, 8);
+  member(p, "count", four, 0);
+  member(p, "size", four, 4);
+  member(p, "more", more, 8);
+  end_children(p);
+  variable(p, "open", open, 24);
+  variable(p, "replaced", pair, 24);
+  variable_at(p, "one_name", pair, object(p, "another_name", 8));
+  variable_at(p, "name", pair, object(p, "another_name_2", 8));
+  variable_at(p, "calls", pair, object(p, "step.calls.3", 8));
+  variable_at(p, "calls", pair, object(p, "calls.lto_priv.0", 8));
+  variable_at(p, "calls", pair, object(p, "recalls.0", 8));
+  variable_at(p, "calls", pair, object(p, "_ZZ4stepvE5calls", 8));
+  variable_at(p, "calls", pair, object(p, "_ZZ4stepvE15callscallscalls", 8));
+  variable_at(p, "calls", pair, object(p, "_ZN12_GLOBAL__N_15callsE", 8));
 
   entry(p, UNTYPED);
   STRINGS(w, "untyped");
   BYTES(w, 9, 3);
   put(w, object(p, "untyped", 8), 8);
-  variable(p, "wrong_type", 0xfffffff0);
-  variable(p, "inside_of_an_entry", pair + 1);
-  variable(p, "too_large", array_type(p, four, 9));
-  variable(p, "agreed", pair);
+  variable(p, "wrong_type", 0xfffffff0, 8);
+  variable(p, "inside_of_an_entry", pair + 1, 8);
+  variable(p, "too_large", array_type(p, four, 9), 32);
+  variable(p, "agreed", pair, 8);
   variable_at(p, "agreed", alias_type(p, pair), p->symbols[p->symbol_count - 1].address);
-  variable(p, "disputed", pair);
+  variable(p, "disputed", pair, 8);
   variable_at(p, "disputed", four, p->symbols[p->symbol_count - 1].address);
-  variable(p, LONG_NAME, pair);
+  variable(p, LONG_NAME, pair, 8);
   end_fields(p, length);
 }
 
@@ -1198,14 +1238,14 @@ static size_t go_structure(fields_program_t *p, const char *name, unsigned kind,
 static void made_languages(fields_program_t *p) {
   size_t length = begin_fields(p, 0x16);
   size_t four = number_type(p, 4);
-  variable(p, "main.box", go_structure(p, "main.Box", 25, four));
-  variable(p, "main.generic", go_structure(p, "main.Pair[sync.Mutex]", 25, four));
-  variable(p, "main.other", go_structure(p, "example.com/shop.Box", 25, four));
-  variable(p, "main.names", go_structure(p, "main.Names", 23, four));
-  variable(p, "main.mutex", go_structure(p, "sync.Mutex", 25, four));
-  variable(p, "main.pointer", go_structure(p, "sync/atomic.Pointer[example.com/shop.Box]", 25, four));
-  variable(p, "main.pool", go_structure(p, "unique.Handle[example.com/shop.Box]", 25, four));
-  variable(p, "main.counts", array_type(p, four, 4));
+  variable(p, "main.box", go_structure(p, "main.Box", 25, four), 8);
+  variable(p, "main.generic", go_structure(p, "main.Pair[sync.Mutex]", 25, four), 8);
+  variable(p, "main.other", go_structure(p, "example.com/shop.Box", 25, four), 8);
+  variable(p, "main.names", go_structure(p, "main.Names", 23, four), 8);
+  variable(p, "main.mutex", go_structure(p, "sync.Mutex", 25, four), 8);
+  variable(p, "main.pointer", go_structure(p, "sync/atomic.Pointer[example.com/shop.Box]", 25, four), 8);
+  variable(p, "main.pool", go_structure(p, "unique.Handle[example.com/shop.Box]", 25, four), 8);
+  variable(p, "main.counts", array_type(p, four, 4), 16);
   end_fields(p, length);
   const struct {
     const char *name;
@@ -1213,7 +1253,7 @@ static void made_languages(fields_program_t *p) {
   } others[] = {{"rust", 0x1c}, {"fortran", 0x0e}, {"cpp20", 0x2b}, {"unknown", 0x7fff}};
   for (int i = 0; i < 4; i++) {
     length = begin_fields(p, others[i].language);
-    variable(p, others[i].name, array_type(p, number_type(p, 4), 4));
+    variable(p, others[i].name, array_type(p, number_type(p, 4), 4), 16);
     end_fields(p, length);
   }
 }
@@ -1244,7 +1284,22 @@ static void test_made_fields(writer_t *elf) {
   check_field(s, "split.0", 1, 4, "split.0+1");
   check_field(s, "split.1", 0, 4, "split.pair.right");
   check_field(s, "split.1", 0, 0, "split.pair.right");
-  check_field(s, "defined", 4, 4, "defined.right");
+  check_field(s, "_ZN4shop4pairE", 4, 4, "shop::pair.right");
+  check_field(s, "masked", 0, 1, "masked");
+  check_field(s, "masked", 1, 1, "masked+1");
+  check_field(s, "masked", 4, 4, "masked.last");
+  check_field(s, "masked", 12, 4, "masked.values[1]");
+  check_field(s, "open", 4, 4, "open.size");
+  check_field(s, "open", 12, 4, "open+12");
+  check_field(s, "replaced", 4, 4, "replaced+4");
+  check_field(s, "another_name", 4, 4, "another_name+4");
+  check_field(s, "another_name_2", 4, 4, "another_name_2+4");
+  check_field(s, "step.calls.3", 4, 4, "step.calls.3.right");
+  check_field(s, "calls.lto_priv.0", 4, 4, "calls.lto_priv.0.right");
+  check_field(s, "recalls.0", 4, 4, "recalls.0+4");
+  check_field(s, "_ZZ4stepvE5calls", 4, 4, "step::calls.right");
+  check_field(s, "_ZZ4stepvE15callscallscalls", 4, 4, "step::callscallscalls+4");
+  check_field(s, "_ZN12_GLOBAL__N_15callsE", 4, 4, "(anonymous namespace)::calls.right");
 
   check_field(s, "holds_itself", 4, 4, "holds_itself+4");
   check_field(s, "holds_itself", 0, 0, "holds_itself");

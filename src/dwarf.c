@@ -9,7 +9,7 @@ enum {
   AT_DATA_MEMBER_LOCATION = 0x38, AT_DECLARATION = 0x3c, AT_EXTERNAL = 0x3f, AT_SPECIFICATION = 0x47, AT_TYPE = 0x49,
   AT_BYTE_STRIDE = 0x51, AT_RANGES = 0x55, AT_CALL_FILE = 0x58, AT_CALL_LINE = 0x59, AT_DATA_BIT_OFFSET = 0x6b,
   AT_LINKAGE_NAME = 0x6e, AT_STR_OFFSETS_BASE = 0x72, AT_ADDR_BASE = 0x73, AT_RNGLISTS_BASE = 0x74,
-  AT_MIPS_LINKAGE_NAME = 0x2007, AT_GO_KIND = 0x2900
+  AT_MIPS_LINKAGE_NAME = 0x2007, AT_GNU_VECTOR = 0x2107, AT_GO_KIND = 0x2900
 };
 
 // Zero-sized forms let an entry of one byte stand for any number of attributes. Compilers write a few dozen at most.
@@ -117,6 +117,7 @@ static int slot(uint32_t attribute) {
     case AT_DECLARATION: return DECLARATION;
     case AT_EXTERNAL: return EXTERNAL;
     case AT_ARTIFICIAL: return ARTIFICIAL;
+    case AT_GNU_VECTOR: return GNU_VECTOR;
     case AT_GO_KIND: return GO_KIND;
     default: return VALUES;
   }

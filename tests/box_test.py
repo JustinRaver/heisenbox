@@ -181,6 +181,12 @@ def neighbouring_fields(box):
 
 
 @test
+def neighbours_in_eight_bytes(box):
+    failure = box.search('pair')['failure']
+    equal([s['memory'] for s in failure['steps'] if s['step'] == 'skipped'], ['queue.head, queue.tail'])
+
+
+@test
 def memory_that_the_kernel_writes(box):
     failure = box.search('receive')['failure']
     equal(decisive(failure), ((3, 'record[0]', 0), (7, 2, 'receive.c:10 receive, in read')))

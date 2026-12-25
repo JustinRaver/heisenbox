@@ -26,6 +26,7 @@ READER = os.path.join(ROOT, "build", "layouts_test")
 SCALARS = ["char @", "signed char @", "unsigned short @", "short @", "int @", "unsigned @", "long @", "unsigned long @",
            "float @", "double @", "long double @", "__int128 @", "void *@", "const char *@", "int (*@)(int)",
            "short (*@)[3]", "enum color @"]
+COMMON_NAMES = ["count", "size", "next"]  # several types have members with these
 
 
 @dataclass
@@ -63,6 +64,7 @@ class Record:
     behind: str = ""
     methods: str = ""
     places: list = field(default_factory=list)
+    names: collections.Counter = field(default_factory=collections.Counter)  # of all members, also of all base classes
 
 
 @dataclass
@@ -71,9 +73,12 @@ class Place:
     member: Member
     readable: bool  # not in a union without a name
     origin: object = None  # its place in the base class
-    beside: object = None  # another place that comes from the same base class, and that is not a bit-field
+    beside: object = None  # another place that comes from the same base class, and that offsetof() knows
     start: int = 0
     size: int = 0
+
+    def is_simple(self):
+        return self.member.bits is None and self.member.name not in COMMON_NAMES
 
 
 def plain(kind):
@@ -121,6 +126,7 @@ class File:
         self.name = f"l{number}.{'cpp' if self.cpp else 'c'}"
         self.options = self.random.choice(["-O0", "-O1", "-O2"]) + f" -gdwarf-{self.random.choice([2, 3, 4, 5, 5])}"
         self.count = 0
+        self.taken = set()  # the common names in the type that is made now
         self.records, self.others, self.variables = [], [], []
         self.lines = ["enum color { RED, GREEN };", "#define PLACE(type, member) __builtin_offsetof(type, member), sizeof(((type *)0)->member)"]
         self.facts, self.probes = [], []
@@ -135,6 +141,10 @@ class File:
         return f"{prefix}{self.count}"
 
     def member_name(self):
+        free = [name for name in COMMON_NAMES if name not in self.taken]
+        if free and self.random.random() < 0.2:
+            self.taken.add(free[0])
+            return free[0]
         return self.new_name(self.random.choice(["__m", "_M"]) if self.random.random() < 0.04 else "m")
 
     # ---- types ----
@@ -174,12 +184,13 @@ class File:
                 members.append(Member(Record(keyword, "", self.members(3, chance < 0.18, bits_inside, self.cpp))))
             else:
                 members.append(self.member(trivial))
-        if not any(m.name and m.bits is None for m in members):
-            members.append(self.member(trivial))
+        if not any(m.name and m.bits is None and m.name not in COMMON_NAMES for m in members):
+            members.append(Member(self.kind(trivial), self.new_name("m")))
         return members
 
     def add_type(self):
         r = self.random
+        self.taken = set()
         chance = r.random()
         if chance < 0.15:
             alias = Alias(self.new_name("t"), self.kind())
@@ -224,23 +235,27 @@ class File:
             for m in members:
                 if m.name:
                     record.places.append(Place(m, readable))
+                    record.names[m.name] += 1
                 elif m.bits is None:
                     add(m.kind.members, readable and m.kind.keyword == "struct")
 
         for base, virtual in record.bases:
             inherited = [Place(p.member, p.readable, p) for p in base.places if not virtual]
             for place in inherited:
-                place.beside = next(p for p in inherited if p.member.bits is None)
+                place.beside = next(p for p in inherited if p.is_simple())
             record.places += inherited
+            record.names += base.names
         add(record.members, True)
 
     def write_facts(self):
         for record in self.records:
             for place in record.places:
                 m = place.member
+                if place.origin and not place.is_simple():
+                    continue
                 if m.bits is None:
                     self.facts.append((place, f"PLACE({record.name}, {m.name})"))
-                elif not place.origin:
+                else:
                     probe = f"probe{len(self.probes)}"
                     self.probes.append((place, probe))
                     self.lines.append(f"extern const {record.name} {probe};")
@@ -259,7 +274,7 @@ class File:
 
     def add_variable(self):
         r = self.random
-        kind = r.choice(self.records) if r.random() < 0.6 else self.kind()
+        kind = r.choice(self.records) if self.records and r.random() < 0.6 else self.kind()
         if r.random() < 0.3:
             kind = Array(kind, [r.randint(1, 4) for _ in range(r.randint(1, 2))])
         name, space = self.new_name("v"), "shop" if self.cpp and r.random() < 0.3 else ""
@@ -281,7 +296,7 @@ class File:
         for place, probe in self.probes:
             used = [i for i, byte in enumerate(elf.bytes_of(probe)) if byte]
             place.start, place.size = used[0], used[-1] + 1 - used[0]
-        for place in (p for record in self.records for p in record.places if p.origin and p.member.bits is not None):
+        for place in (p for record in self.records for p in record.places if p.origin and not p.is_simple()):
             place.start = place.origin.start + place.beside.start - place.beside.origin.start
             place.size = place.origin.size
 
@@ -311,6 +326,9 @@ class Variable:
                     break
                 place = met[0]
                 if offset < start + place.start or offset + size > start + place.start + place.size:
+                    break
+                # In C++ such a name means the member of the class that inherits, or nothing at all.
+                if place.origin and kind.names[place.member.name] > 1:
                     break
                 text, start, whole = f".{place.member.name}", start + place.start, place.size
                 kind = plain(place.member.kind)

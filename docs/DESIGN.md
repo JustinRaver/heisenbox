@@ -248,9 +248,11 @@ files as hostile.
 A variable with a structure or an array in it is named down to the member or element that has all the
 bytes of the access: `queue.items[2].id` (`src/fields.c`). Where that is not certain, the name ends and
 an offset follows, as in `box.mutex+4`: at a union, at bit-fields, at members that belong to the
-library, at the strings, slices and maps of Go, and in Rust. `tests/layouts.py` checks this with random
-C and C++ types: the compiler writes down where it has put each member, and the names of random bytes
-have to agree with that.
+library, at a name that a class and its base class both have, at the strings, slices and maps of Go, and
+in Rust. `tests/layouts.py` checks this with random C and C++ types: the compiler writes down where it
+has put each member, and the names of random bytes have to agree with that. One mistake is left that
+nothing in the program shows: if a file without debug information replaces a weak variable by another
+one of the same size, its members get the names of the replaced one.
 
 Most accesses happen inside of libraries. The story names the line of the program that led there,
 followed by the library function: `main.c:31 replace, in free`.
