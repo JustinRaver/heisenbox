@@ -447,8 +447,8 @@ H(csr) {
 // An instruction at which the search may want to switch threads. The real handler waits in
 // the side table of the page.
 H(point) {
-  const struct behind *b = &c->page->behind[op - c->page->ops];
-  if (c->prv == PRV_U && machine_point(c, b->point, PC())) {
+  const behind_t *b = &c->page->behind[op - c->page->ops];
+  if (c->prv == PRV_U && machine_point(c, b, op, PC())) {
     c->pc = PC();
     c->icount = RETIRED();
     return;
@@ -649,27 +649,29 @@ H(cross) {
 }
 
 H(decode) {
-  uint32_t slot = (uint32_t)(op - c->page->ops);
+  uint32_t slot = (uint32_t)(op - c->page->ops), insn = 0;
   op_t *o = &c->page->ops[slot];
   uint16_t half;
   memcpy(&half, c->page->data + slot * 2, 2);
   if ((half & 3) != 3) {
-    uint32_t insn = expand_compressed(half);
+    insn = expand_compressed(half);
     if (insn) FN(decode_insn)(o, insn, slot, false);
     if (!insn || !o->fn) o->fn = FN(illegal);
   } else if (slot == SLOTS - 1) {
     o->fn = FN(cross);
   } else {
-    uint32_t insn;
     memcpy(&insn, c->page->data + slot * 2, 4);
     FN(decode_insn)(o, insn, slot, true);
     if (!o->fn) o->fn = FN(illegal);
   }
-  uint32_t number = machine_find_point(c, c->page, slot);
-  if (unlikely(number != NO_POINT)) {
-    if (!c->page->behind) c->page->behind = calloc(SLOTS, sizeof *c->page->behind);
-    c->page->behind[slot] = (struct behind){o->fn, number};
-    o->fn = FN(point);
+  if (c->prv == PRV_U) {
+    uint32_t number = machine_user_code(c, slot);
+    if (number != NO_POINT) {
+      if (!c->page->behind) c->page->behind = calloc(SLOTS, sizeof *c->page->behind);
+      if (!c->page->behind) abort();
+      c->page->behind[slot] = (behind_t){o->fn, number, what_it_touches(insn)};
+      o->fn = FN(point);
+    }
   }
   DISPATCH();
 }

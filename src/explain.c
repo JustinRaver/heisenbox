@@ -212,11 +212,9 @@ static outcome_t watch(box_t *b, const departures_t *d, watch_t *w) {
   for (int pass = 0; pass < 2; pass++) {
     w->second = pass == 1;
     shared_forget(&w->shared);
-    machine_restore(m, b->start);
     cpu_flush_code(&m->cpu);
-    schedule_follow_list(&m->schedule, d->list, d->count);
     m->observer = &w->observer;
-    outcome = box_run(b);
+    outcome = box_run(b, &(plan_t){.list = d->list, .count = d->count});
     m->observer = NULL;
   }
   shared_free(&w->shared);
@@ -246,7 +244,7 @@ typedef struct {
 static void fetch_file(box_t *b, const char *path, text_t *out) {
   machine_t *m = b->m;
   machine_restore(m, b->start);
-  schedule_follow_default(&m->schedule);
+  schedule_follow(&m->schedule, &(plan_t){0});
   m->cpu.x[11] = 1;  // the answer to its question what to do
   m->input = path;
   m->input_len = strlen(path);

@@ -1,0 +1,13 @@
+Why: the test reports failure when a loop takes less than one millisecond (PR_IntervalNow's resolution), which has nothing to do with concurrency and happens on most runs.
+diff --git a/benchmarks/radbench/Benchmarks/bug5/src/cvar.c b/benchmarks/radbench/Benchmarks/bug5/src/cvar.c
+index 1e44ea23..ed11765f 100644
+--- a/benchmarks/radbench/Benchmarks/bug5/src/cvar.c
++++ b/benchmarks/radbench/Benchmarks/bug5/src/cvar.c
+@@ -264,7 +264,6 @@ static void Measure(void (*func)(void), const char *msg)
+ 
+     if (debug_mode) printf("%40s: %6.2f usec\n", msg, d / count);
+ 
+-    if (0 ==  d) failed = PR_TRUE;
+ }
+ 
+ static PRIntn PR_CALLBACK RealMain(int argc, char **argv)

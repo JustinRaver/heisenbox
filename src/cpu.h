@@ -70,6 +70,14 @@ struct op {
   uint8_t rd, rs1, rs2, aux;
 };
 
+// What stands behind a scheduling point: its number, the real handler, and what it touches.
+typedef struct {
+  handler_t *fn;
+  uint32_t point;
+  uint8_t touch;
+} behind_t;
+enum { TOUCH_NOTHING, TOUCH_READ, TOUCH_WRITE, TOUCH_ATOMIC, TOUCH_KERNEL };
+
 #define SLOTS 2048
 
 // The decoded form of one physical page. The two extra slots lead on to the next page.
@@ -80,10 +88,8 @@ struct code_page {
   uint32_t cross_insn;     // the instruction that spans the end of this page, when last seen
   handler_t *cross_fn;
   uint64_t identity;       // hash of the contents, names the page independent of its address
-  struct behind {          // for slots with a scheduling point: its number and the real handler
-    handler_t *fn;
-    uint32_t point;
-  } *behind;
+  behind_t *behind;        // by slot, null if the page has no scheduling point
+  handler_t *decode;       // what a slot holds before it is decoded
   code_page_t *next_free;
 };
 

@@ -17,7 +17,7 @@
 
 #include "archive.h"
 #include "explain.h"
-#include "explore.h"
+#include "search.h"
 #include "world.h"
 
 #define VERSION "0.1.0"
@@ -369,12 +369,44 @@ static void progress(const char *format, ...) {
   va_end(args);
 }
 
+// Runs a saved failure from the very beginning, in a machine of its own.
+static story_t *explain_world(const world_t *w, const text_t *guest, const options_t *o) {
+  box_t b;
+  box_init(&b, start_box(w, guest, o->verbose), o->workers);
+  b.instruction_limit = w->instruction_limit;
+  b.time_limit = w->time_limit;
+  b.points = w->points;
+  schedule_use_points(&b.m->schedule, &b.points);
+  return explain(&b, &w->departures);
+}
+
 // ---- commands ----
 
 static void print_failure(const story_t *story, const char *headline) {
   bool color = use_color();
   printf("%s%s%s\n\n", color ? "\033[1;31m" : "", headline, color ? "\033[0m" : "");
   story_print(story, stdout, terminal_width() - 4, color);
+}
+
+static void print_found(const failure_t *f, const story_t *story, const char *path, double seconds) {
+  char how[80], headline[256];
+  uint32_t needed = f->departures.count;
+  outcome_text(&f->outcome, how, sizeof how);
+  if (!f->number) {
+    snprintf(headline, sizeof headline, "Fails in the default order already, without a forced switch: %s.", how);
+  } else {
+    snprintf(headline, sizeof headline, "Fails: %s. Found with schedule %llu, after %.1f s. %u %s to make it happen every time:", how,
+             (unsigned long long)f->number, seconds, needed, needed == 1 ? "decision is enough" : "decisions are needed");
+  }
+  print_failure(story, headline);
+  printf("\n  Run it again: heisenbox replay %s\n", path);
+}
+
+static void print_statistics(const search_t *s, double total) {
+  printf("\"schedules\":%llu,\"different\":%llu,\"points\":%u,\"pairs\":%u,\"unseen_pairs\":%u,\"kept\":%u,\"single_switches\":%llu,\"single_switches_tried\":%llu,"
+         "\"instructions_per_run\":%llu,\"seconds\":%.3f",
+         (unsigned long long)s->done, (unsigned long long)s->different, s->b->points.count, s->pair_count, s->unseen_count, s->kept_count,
+         (unsigned long long)s->singles, (unsigned long long)s->singles_tried, (unsigned long long)(s->done ? s->instructions / s->done : 0), total);
 }
 
 static int test(options_t *o) {
@@ -385,41 +417,32 @@ static int test(options_t *o) {
   w.guest = hash_of(&guest);
   w.memory = memory_for(o, w.initrd.len);
   progress("starting the box");
-  machine_t *m = start_box(&w, &guest, o->verbose);
   box_t b;
-  box_init(&b, m, o->workers);
+  box_init(&b, start_box(&w, &guest, o->verbose), o->workers);
   b.time_limit = (uint64_t)(o->timeout * 1e9);
-  double ready = now();
 
-  progress("watching the first runs");
-  explore_profile(&b, 4, o->seed);
-  double watched = now(), next_note = watched;
-  uint64_t done = 0, chunk = (uint64_t)o->workers * 4;
-  outcome_t outcome = {0};
+  search_t s;
+  failure_t failure = {0};
+  search_init(&s, &b, o->seed);
   bool found = false;
-  while (!found && done < o->schedules && (!o->time || now() - start < o->time)) {
-    if (chunk > o->schedules - done) chunk = o->schedules - done;
-    double before = now();
-    uint64_t at = explore_search(&b, o->seed, done, chunk, &outcome);
-    found = at < done + chunk;
-    done = found ? at : done + chunk;
-    double took = now() - before;
-    if (took < 0.5) chunk *= 2;
-    if (now() > next_note) progress("%llu schedules, %.0f s", (unsigned long long)done, now() - start), next_note = now() + 0.2;
+  while (!found && s.done < o->schedules && (!o->time || now() - start < o->time)) {
+    found = search_step(&s, o->schedules - s.done, &failure);
+    progress("%llu schedules, %.0f s", (unsigned long long)s.done, now() - start);
   }
-  double searched = now();
+  double searched = now() - start;
 
+  char path[4096];
   story_t *story = NULL;
-  char path[4096] = "", how[80], headline[256];
   if (found) {
-    progress("schedule %llu fails; looking for the shortest one", (unsigned long long)done);
-    if (!explore_shrink(&b, o->seed, done, &outcome, &w.departures)) fail(EXIT_BROKEN, "the failure did not repeat; this is a bug in heisenbox");
-    story = explain(&b, &w.departures);
+    progress("schedule %llu fails; looking for the shortest one", (unsigned long long)failure.number);
+    if (failure.number) shrink(&s, &failure);
     w.points = b.points;
+    w.departures = failure.departures;
     w.instruction_limit = b.instruction_limit;
     w.time_limit = b.time_limit;
-    snprintf(path, sizeof path, "%s", o->save ? o->save : base_of(o->command[0]));
-    if (!o->save) strncat(path, ".world", sizeof path - strlen(path) - 1);
+    story = explain_world(&w, &guest, o);
+    if (!outcome_same(&story->outcome, &failure.outcome)) fail(EXIT_BROKEN, "the failure did not repeat; this is a bug in heisenbox");
+    snprintf(path, sizeof path, "%s%s", o->save ? o->save : base_of(o->command[0]), o->save ? "" : ".world");
     if (!world_save(&w, path)) fail(EXIT_BROKEN, "cannot write %s: %s", path, strerror(errno));
   }
   progress("");
@@ -427,31 +450,21 @@ static int test(options_t *o) {
   if (o->json) {
     printf("{\"found\":%s,\"command\":", found ? "true" : "false");
     json_string(stdout, w.command);
-    printf(",\"schedules\":%llu,\"different\":%llu,\"points\":%u,\"single_switches\":%llu,\"seconds\":{\"start\":%.3f,\"profile\":%.3f,\"search\":%.3f,\"total\":%.3f},\"instructions_per_run\":%llu",
-           (unsigned long long)(found ? done + 1 : done), (unsigned long long)b.paths, b.points.count, (unsigned long long)b.single_count, ready - start,
-           watched - ready, searched - watched, now() - start, (unsigned long long)(b.runs ? b.instructions / b.runs : 0));
+    printf(",");
+    print_statistics(&s, now() - start);
     if (found) {
-      printf(",\"switches\":%u,\"world\":", w.departures.count);
+      printf(",\"schedule\":%llu,\"seconds_to_failure\":%.3f,\"switches\":%u,\"world\":", (unsigned long long)failure.number, searched, failure.departures.count);
       json_string(stdout, path);
       printf(",\"failure\":");
       story_print_json(story, stdout);
     }
     printf("}\n");
   } else if (found) {
-    outcome_text(&outcome, how, sizeof how);
-    if (!done) {
-      snprintf(headline, sizeof headline, "Fails in the default order already, without a forced switch: %s.", how);
-    } else {
-      snprintf(headline, sizeof headline, "Fails: %s. Found with schedule %llu, after %.1f s. %u %s to make it happen every time:", how,
-               (unsigned long long)done, searched - start, w.departures.count, w.departures.count == 1 ? "decision is enough" : "decisions are needed");
-    }
-    print_failure(story, headline);
-    printf("\n  Run it again: heisenbox replay %s\n", path);
+    print_found(&failure, story, path, searched);
   } else {
-    uint64_t singles = b.single_count < done ? b.single_count : done - 1;
-    printf("No failure in %llu schedules (%llu of them different), %.1f s.\n", (unsigned long long)done, (unsigned long long)b.paths, now() - start);
-    printf("  %u places where threads may meet; %llu %s with one forced switch there, %llu random schedules with more.\n", b.points.count,
-           (unsigned long long)singles, singles == b.single_count ? "schedules, that is all of them," : "schedules", (unsigned long long)(done - 1 - singles));
+    printf("No failure in %llu schedules (%llu of them different), %.1f s.\n", (unsigned long long)s.done, (unsigned long long)s.different, now() - start);
+    printf("  %u places where threads may meet; %llu of %llu possible single switches there were tried.\n", b.points.count,
+           (unsigned long long)s.singles_tried, (unsigned long long)s.singles);
   }
   if (story) story_free(story);
   return found ? EXIT_FOUND : 0;
@@ -462,14 +475,7 @@ static int replay(options_t *o) {
   text_t guest = load_guest();
   if (!world_load(&w, o->command[0])) fail(EXIT_USAGE, "%s is not a failure saved by this version of heisenbox", o->command[0]);
   if (w.guest != hash_of(&guest)) fail(EXIT_BROKEN, "%s was saved with another guest.img", o->command[0]);
-  machine_t *m = start_box(&w, &guest, o->verbose);
-  box_t b;
-  box_init(&b, m, o->workers);
-  b.instruction_limit = w.instruction_limit;
-  b.time_limit = w.time_limit;
-  b.points = w.points;
-  schedule_use_points(&m->schedule, &b.points);
-  story_t *story = explain(&b, &w.departures);
+  story_t *story = explain_world(&w, &guest, o);
   bool fails = outcome_fails(&story->outcome);
   if (o->json) {
     printf("{\"command\":");
@@ -496,13 +502,15 @@ static int run(options_t *o) {
   box_init(&b, m, 1);
   b.time_limit = (uint64_t)(o->timeout * 1e9);
   double before = now();
-  outcome_t outcome = box_run(&b);
+  outcome_t outcome = box_run(&b, &(plan_t){0});
   double took = now() - before;
   char how[80];
   if (m->text[TEXT_OUTPUT].len) fwrite(m->text[TEXT_OUTPUT].data, 1, m->text[TEXT_OUTPUT].len, stdout);
   fflush(stdout);
   fprintf(stderr, "heisenbox: %s, %.1f million instructions in %.2f s\n", outcome_text(&outcome, how, sizeof how), (double)outcome.instructions / 1e6, took);
-  return outcome.reason == STOP_EXIT && !(outcome.exit_code & 0x7f) ? (int)(outcome.exit_code >> 8 & 0xff) : EXIT_BROKEN;
+  if (outcome.reason != STOP_EXIT) return EXIT_BROKEN;
+  int signal = (int)(outcome.exit_code & 0x7f);
+  return signal ? 128 + signal : (int)(outcome.exit_code >> 8 & 0xff);
 }
 
 int main(int argc, char **argv) {

@@ -5,7 +5,7 @@
 
 #include <stdio.h>
 
-#include "explore.h"
+#include "box.h"
 #include "symbols.h"
 
 #define MAX_FRAMES 24

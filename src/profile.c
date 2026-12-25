@@ -1,0 +1,137 @@
+#include "profile.h"
+
+#include "locks.h"
+#include "shared.h"
+
+#define VISITS 12
+
+// The last few that touched a piece of memory.
+typedef struct {
+  struct visit {
+    uint32_t thread, point;
+    uint32_t locks;        // number of the set that the thread held
+    uint32_t threads;      // how many existed
+    bool writes;
+  } visit[VISITS];
+  uint32_t count;
+} visits_t;
+
+typedef struct {
+  observer_t observer;
+  shared_t shared;
+  locks_t locks;
+  bool second;
+  map_t visited;           // memory to its number in the list, plus one
+  visits_t *visits;
+  uint32_t visits_count, visits_cap;
+  map_t point_index, pair_index;
+  profile_t *result;
+} watch_t;
+
+static uint32_t add_point(watch_t *w, machine_t *m, uint64_t pc) {
+  profile_t *r = w->result;
+  uint64_t page = m->cpu.page->identity;
+  uint32_t slot = (uint32_t)(pc & (PAGE_SIZE - 1)) >> 1;
+  if (r->point_count == MOST_FOUND_POINTS) return NO_POINT;
+  uint32_t *at = map_put(&w->point_index, mix(page, slot));
+  if (!*at) {
+    r->points[r->point_count].page = page;
+    r->points[r->point_count].slot = slot;
+    r->points[r->point_count].hits = 0;
+    r->points[r->point_count].open = false;
+    *at = ++r->point_count;
+  }
+  r->points[*at - 1].hits++;
+  return *at - 1;
+}
+
+static void add_pair(watch_t *w, const thread_t *threads, const struct visit *first, const struct visit *second) {
+  profile_t *r = w->result;
+  if (second->thread >= first->threads) return;  // it did not exist yet
+  uint32_t *known = map_put(&w->pair_index, (uint64_t)first->point << 32 | second->point);
+  if (!*known) {
+    if (r->pair_count == MOST_FOUND_PAIRS) return;
+    r->pairs[r->pair_count].first = first->point;
+    r->pairs[r->pair_count].second = second->point;
+    r->pairs[r->pair_count].open = false;
+    *known = ++r->pair_count;
+  }
+  if (r->pairs[*known - 1].open) return;
+  r->pairs[*known - 1].first_by = threads[first->thread].name;
+  r->pairs[*known - 1].second_by = threads[second->thread].name;
+  if (threads[first->thread].ended || locks_overlap(&w->locks, first->locks, second->locks)) return;
+  r->pairs[*known - 1].open = r->points[first->point].open = r->points[second->point].open = true;
+}
+
+static void add_visit(watch_t *w, const thread_t *threads, uint32_t granule, struct visit now) {
+  uint32_t *at = map_put(&w->visited, (uint64_t)granule + 1);
+  if (!*at) {
+    if (w->visits_count == w->visits_cap) {
+      w->visits_cap = w->visits_cap ? w->visits_cap * 2 : 1024;
+      w->visits = realloc(w->visits, w->visits_cap * sizeof *w->visits);
+      if (!w->visits) abort();
+    }
+    w->visits[w->visits_count++].count = 0;
+    *at = w->visits_count;
+  }
+  visits_t *v = &w->visits[*at - 1];
+  bool known = false;
+  for (uint32_t i = 0; i < v->count && i < VISITS; i++) {
+    const struct visit *other = &v->visit[i];
+    if (other->thread == now.thread) known |= other->point == now.point && other->locks == now.locks;
+    else if (other->writes || now.writes) add_pair(w, threads, other, &now);
+  }
+  if (!known) v->visit[v->count++ % VISITS] = now;
+}
+
+static void watch_access(observer_t *o, machine_t *m, const access_t *a) {
+  watch_t *w = (watch_t *)o;
+  uint32_t thread = shared_thread(&w->shared, m);
+  uint32_t granule = thread == NOBODY ? NOBODY : shared_granule(&w->shared, m, a->va);
+  if (granule == NOBODY) return;
+  bool writes = a->kind == ACCESS_WRITE || a->kind == ACCESS_ATOMIC;
+  if (!w->second) {
+    shared_mark(&w->shared, granule, thread, writes);
+  } else if (shared_conflicts(&w->shared, granule)) {
+    uint32_t point = add_point(w, m, a->pc);
+    struct visit now = {thread, point, locks_of(&w->locks, thread), m->schedule.thread_count, writes};
+    if (point != NO_POINT) add_visit(w, m->schedule.threads, granule, now);
+  }
+  if (writes) locks_change(&w->locks, thread, (uint64_t)granule << 3 | (a->va & 7), a);
+}
+
+static void watch_syscall(observer_t *o, machine_t *m, uint64_t pc) {
+  watch_t *w = (watch_t *)o;
+  uint32_t point = w->second && shared_thread(&w->shared, m) != NOBODY ? add_point(w, m, pc) : NO_POINT;
+  if (point != NO_POINT) w->result->points[point].open = true;
+  shared_forget(&w->shared);
+}
+
+static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
+  (void)m, (void)choice;
+  shared_forget(&((watch_t *)o)->shared);
+}
+
+void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
+  machine_t *m = b->m;
+  coverage_t *coverage = m->schedule.coverage;
+  watch_t w = {.observer = {.access = watch_access, .syscall = watch_syscall, .choice = watch_choice}, .result = result};
+  result->point_count = result->pair_count = 0;
+  shared_init(&w.shared, m);
+  locks_init(&w.locks);
+  m->schedule.coverage = NULL;
+  cpu_flush_code(&m->cpu);
+  m->observer = &w.observer;
+  for (int pass = 0; pass < 2; pass++) {
+    w.second = pass == 1;
+    locks_begin(&w.locks);
+    shared_forget(&w.shared);
+    box_run(b, plan);
+  }
+  m->observer = NULL;
+  cpu_flush_code(&m->cpu);
+  m->schedule.coverage = coverage;
+  shared_free(&w.shared);
+  locks_free(&w.locks);
+  free(w.visited.entries), free(w.visits), free(w.point_index.entries), free(w.pair_index.entries);
+}

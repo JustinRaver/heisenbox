@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "coverage.h"
 #include "cpu.h"
 #include "map.h"
 
@@ -40,6 +41,7 @@ typedef struct {
   uint64_t page;
   uint32_t slot;
   uint64_t hits;          // how often all threads together met it in the profile
+  uint64_t contested;     // how often another thread could have run instead
 } point_t;
 
 typedef struct {
@@ -70,45 +72,65 @@ typedef struct {
   int64_t priority;
 } thread_t;
 
-enum mode { FOLLOW_DEFAULT, FOLLOW_LIST, FOLLOW_PLAN };
-
-// A schedule given by a rule instead of a list: see explore.c.
+// What a run is to follow: a list of departures, and a rule where the list says nothing. An
+// empty plan is the default order. See explore.c for how plans are made.
 #define MAX_ALARMS 8
+#define NEVER UINT64_MAX
 enum rule {
   RULE_ORDER,             // the default order, except where an alarm goes off
   RULE_PRIORITY,          // the thread with the highest random priority runs; alarms lower it
   RULE_WALK,              // switch at random, at one of `walk` points
 };
 typedef struct {
+  const departure_t *list;
+  uint32_t count;
+  uint64_t handover;      // after so many choices the list ends and the rule begins, or 0: both apply
   enum rule rule;
   uint64_t seed;
   uint32_t walk;
   uint32_t alarms;
   struct {
-    uint32_t point;
-    uint64_t hit;         // counted over all threads
+    uint32_t point;       // or NO_POINT: at the choice with the number `hit`, another thread is taken
+    uint64_t hit;         // counted over all threads, among the contested ones unless there is a delay
     uint64_t delay;
+    uint32_t until;       // the thread waits until another one has passed this point; or NO_POINT
+    uint32_t by;          // name of a thread that is likely to do that
   } alarm[MAX_ALARMS];
 } plan_t;
+
+// What a snapshot has to keep.
+typedef struct {
+  thread_t *threads;
+  uint32_t thread_count, last;
+  bool started, yielded, woke;
+  uint64_t begun_at;
+} schedule_saved_t;
 
 typedef struct {
   thread_t *threads;
   uint32_t thread_count;
   map_t by_task;
   uint32_t last;          // who had the processor last
+  uint32_t runnable;      // how many could run then, itself included
+  uint64_t last_choice;   // and when that was, on the machine's clock
   bool started;
+  uint64_t begun_at;      // the instruction count at the first choice. From then on points count.
 
   const points_t *points;
+  uint32_t point_count;   // when the tables below were made
   uint32_t *hits;         // by thread and point
   uint64_t *totals;       // by point
+  uint64_t *contested;    // by point: only while another thread could run
   bool *armed;            // points at which something may have to happen
 
-  enum mode mode;
+  coverage_t *coverage;   // null if nobody wants to know
+
   plan_t plan;
   uint64_t random;
-  int64_t lowest;
-  const departure_t *list;
-  uint32_t list_count;
+  int64_t lowest, highest;
+  uint32_t held, until;   // who waits for another thread to pass which point
+  uint32_t favoured;      // name of the thread that is to run now because of that, or 0
+  bool passed;            // it has happened just now
   map_t list_index;
 
   // What happened since the last choice.
@@ -119,7 +141,8 @@ typedef struct {
   bool record;
   departure_t *log;
   uint32_t log_count, log_cap;
-  uint32_t choices, switches, endings;
+  uint32_t switches, endings;
+  uint64_t choices;
   uint64_t path;          // hash of all choices so far
 } schedule_t;
 
@@ -127,11 +150,10 @@ uint32_t points_add(points_t *p, uint64_t page, uint32_t slot);
 
 void schedule_init(schedule_t *s);
 void schedule_start(schedule_t *s);
-void schedule_restore(schedule_t *s, const thread_t *threads, uint32_t count, uint32_t last, bool started);
+void schedule_save(const schedule_t *s, schedule_saved_t *saved);
+void schedule_restore(schedule_t *s, const schedule_saved_t *saved);
 void schedule_use_points(schedule_t *s, const points_t *points);
-void schedule_follow_default(schedule_t *s);
-void schedule_follow_plan(schedule_t *s, const plan_t *plan);
-void schedule_follow_list(schedule_t *s, const departure_t *list, uint32_t count);
+void schedule_follow(schedule_t *s, const plan_t *plan);
 
 thread_t *schedule_find(schedule_t *s, uint64_t task);
 
@@ -140,7 +162,9 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count);
 void schedule_event(machine_t *m, const uint64_t *arg);
 
 // A thread stands before a point. Returns true if it has to give way first.
-bool machine_point(cpu_t *c, uint32_t point, uint64_t pc);
-uint32_t machine_find_point(cpu_t *c, const code_page_t *page, uint32_t slot);
+bool machine_point(cpu_t *c, const behind_t *b, const op_t *op, uint64_t pc);
+
+// User code is about to be executed for the first time. Returns its point, or NO_POINT.
+uint32_t machine_user_code(cpu_t *c, uint32_t slot);
 
 #endif

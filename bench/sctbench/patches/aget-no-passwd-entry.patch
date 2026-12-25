@@ -1,0 +1,14 @@
+Why: getpwuid returns NULL when the user has no passwd entry (containers, minimal guests, static NSS); without this aget segfaults before any thread is created.
+diff --git a/benchmarks/conc-bugs/aget-bug2/aget-devel/Resume.c b/benchmarks/conc-bugs/aget-bug2/aget-devel/Resume.c
+index 41423079..cfe4cd19 100755
+--- a/benchmarks/conc-bugs/aget-bug2/aget-devel/Resume.c
++++ b/benchmarks/conc-bugs/aget-bug2/aget-devel/Resume.c
+@@ -118,7 +118,7 @@ int read_log(struct hist_data *h)
+ 	if ((fp = fopen(logfile, "r")) == NULL) {
+ 		if (errno == ENOENT) {
+ 			pw = getpwuid(getuid());
+-			if(pw->pw_dir != NULL) {
++			if(pw != NULL && pw->pw_dir != NULL) {
+ 				s = &req->lfile[strlen(req->lfile)-1];
+ 				while(*s!='/' && s!=req->lfile)
+ 					s--;

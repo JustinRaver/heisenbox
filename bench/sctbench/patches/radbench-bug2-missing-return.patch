@@ -1,0 +1,13 @@
+Why: testfunc has no return statement; in C++ that is undefined behaviour and g++ at -O1 lets execution run into the next function.
+diff --git a/benchmarks/radbench/Benchmarks/bug2/src/test-ctxt.cpp b/benchmarks/radbench/Benchmarks/bug2/src/test-ctxt.cpp
+index 6a189ea6..43a52444 100644
+--- a/benchmarks/radbench/Benchmarks/bug2/src/test-ctxt.cpp
++++ b/benchmarks/radbench/Benchmarks/bug2/src/test-ctxt.cpp
+@@ -39,6 +39,7 @@ static void * testfunc(void *ignored) {
+ //      JS_BeginRequest(cx);
+ //      JS_EndRequest(cx);
+     }
++    return NULL;
+ }
+ 
+ int main(void) {

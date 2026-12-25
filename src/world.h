@@ -3,7 +3,7 @@
 #ifndef HEISENBOX_WORLD_H
 #define HEISENBOX_WORLD_H
 
-#include "explore.h"
+#include "box.h"
 
 typedef struct {
   char *command;           // for display only

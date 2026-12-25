@@ -1,0 +1,16 @@
+Why: the SPLASH-2 barrier macro uses x86 'lock cmpxchg' (a 32-bit compare-and-swap, full barrier); __sync_val_compare_and_swap on the same 32 bits is the portable equivalent.
+diff --git a/benchmarks/splash2/null_macros/c.m4.null b/benchmarks/splash2/null_macros/c.m4.null
+index 5e32ca17..cc178d57 100644
+--- a/benchmarks/splash2/null_macros/c.m4.null
++++ b/benchmarks/splash2/null_macros/c.m4.null
+@@ -10,9 +10,7 @@ define(BARRIER, `{
+ 	int oldcount = ($1).count;
+ 	int newcount = oldcount + lsense;
+ 	int updatedcount;
+-	asm("lock cmpxchg %1,%2" : 
+-	    "=a" (updatedcount) : 
+-	    "r" (newcount), "m" (($1).count), "0a" (oldcount) );
++	updatedcount = __sync_val_compare_and_swap((volatile int *)&(($1).count), oldcount, newcount);
+ 	if (updatedcount == oldcount) {
+ 	    if ((newcount == ($2) && lsense == 1) || (newcount == 0 && lsense == -1))
+ 		($1).gsense = -lsense;

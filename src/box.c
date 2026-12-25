@@ -1,0 +1,101 @@
+#include "box.h"
+
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+void box_init(box_t *b, machine_t *m, int workers) {
+  *b = (box_t){.m = m, .workers = workers, .instruction_limit = 2000000000, .time_limit = 60000000000};
+  b->start = machine_snapshot(m);
+  b->start_count = m->cpu.icount;
+  b->start_time = machine_time(m);
+  schedule_use_points(&m->schedule, &b->points);
+}
+
+static enum stop_reason run_until(box_t *b, const plan_t *plan, uint64_t count) {
+  machine_restore(b->m, b->start);
+  schedule_follow(&b->m->schedule, plan);
+  b->m->deadline = b->start_time + b->time_limit;
+  return machine_run(b->m, count);
+}
+
+void box_skip_start(box_t *b) {
+  const plan_t in_order = {0};
+  run_until(b, &in_order, b->start_count + b->instruction_limit);
+  uint64_t choice = b->m->schedule.begun_at;
+  if (!choice || run_until(b, &in_order, choice - 1) != STOP_LIMIT) return;
+  b->start = machine_snapshot(b->m);
+  b->skipped = b->m->cpu.icount - b->start_count;
+}
+
+outcome_t box_run(box_t *b, const plan_t *plan) {
+  machine_t *m = b->m;
+  enum stop_reason reason = run_until(b, plan, b->start_count + b->instruction_limit);
+  return (outcome_t){.reason = reason, .exit_code = reason == STOP_EXIT ? m->exit_code : 0, .instructions = m->cpu.icount - b->start_count,
+                     .path = m->schedule.path, .choices = m->schedule.choices, .quiet = machine_time(m) - m->schedule.last_choice};
+}
+
+bool outcome_fails(const outcome_t *o) { return o->reason != STOP_EXIT || o->exit_code != 0; }
+
+bool outcome_same(const outcome_t *a, const outcome_t *b) {
+  // Whether a program hangs asleep or busy often depends on details nobody cares about.
+  bool a_hangs = a->reason != STOP_EXIT, b_hangs = b->reason != STOP_EXIT;
+  return a_hangs == b_hangs && a->exit_code == b->exit_code;
+}
+
+departures_t box_record(box_t *b, const plan_t *plan, outcome_t *outcome) {
+  schedule_t *s = &b->m->schedule;
+  s->record = true;
+  *outcome = box_run(b, plan);
+  s->record = false;
+  departures_t d = {malloc(s->log_count * sizeof(departure_t) + 1), s->log_count};
+  if (!d.list) abort();
+  if (d.count) memcpy(d.list, s->log, d.count * sizeof *d.list);
+  return d;
+}
+
+void *shared_memory(size_t size) {
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+  if (p == MAP_FAILED) abort();
+  return p;
+}
+
+uint64_t box_run_jobs(box_t *b, uint64_t count, job_t *job, void *context) {
+  struct {
+    _Atomic uint64_t next, best;
+  } *shared = shared_memory(sizeof *shared);
+  atomic_store(&shared->best, count);
+  uint64_t workers = count < (uint64_t)b->workers ? count : (uint64_t)b->workers;
+  pid_t pids[MOST_WORKERS];
+  fflush(NULL);
+  for (uint64_t w = 0; w < workers; w++) {
+    pids[w] = fork();
+    if (pids[w] < 0) {
+      perror("heisenbox: fork");
+      exit(3);
+    }
+    if (pids[w]) continue;
+    for (;;) {
+      uint64_t mine = atomic_fetch_add(&shared->next, 1), best = atomic_load(&shared->best);
+      if (mine >= best) _exit(0);
+      if (!job(b, context, mine)) continue;
+      while (mine < best && !atomic_compare_exchange_weak(&shared->best, &best, mine)) {}
+    }
+  }
+  bool broken = false;
+  for (uint64_t w = 0; w < workers; w++) {
+    int status;
+    if (waitpid(pids[w], &status, 0) < 0 || status) broken = true;
+  }
+  if (broken) {
+    fprintf(stderr, "heisenbox: a worker process has died; this is a bug in heisenbox\n");
+    exit(3);
+  }
+  uint64_t best = atomic_load(&shared->best);
+  munmap(shared, sizeof *shared);
+  return best;
+}

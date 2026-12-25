@@ -6,8 +6,6 @@
 #include "cpu.h"
 #include "schedule.h"
 
-#define NEVER UINT64_MAX
-
 enum access_kind { ACCESS_READ = 0, ACCESS_WRITE = 1, ACCESS_ATOMIC_READ = 2, ACCESS_ATOMIC = 3 };
 
 enum stop_reason {

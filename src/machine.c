@@ -282,9 +282,7 @@ struct snapshot {
   uint64_t warp, timer;
   size_t text_len[TEXTS];
   uint32_t mapping_count;
-  thread_t *threads;
-  uint32_t thread_count, last;
-  bool started;
+  schedule_saved_t schedule;
 };
 
 snapshot_t *machine_snapshot(machine_t *m) {
@@ -295,13 +293,7 @@ snapshot_t *machine_snapshot(machine_t *m) {
   s->timer = m->timer;
   for (int i = 0; i < TEXTS; i++) s->text_len[i] = m->text[i].len;
   s->mapping_count = m->mapping_count;
-  schedule_t *schedule = &m->schedule;
-  s->thread_count = schedule->thread_count;
-  s->last = schedule->last;
-  s->started = schedule->started;
-  s->threads = malloc(s->thread_count * sizeof *s->threads + 1);
-  if (!s->threads) abort();
-  memcpy(s->threads, schedule->threads, s->thread_count * sizeof *s->threads);
+  schedule_save(&m->schedule, &s->schedule);
   return s;
 }
 
@@ -315,7 +307,7 @@ void machine_restore(machine_t *m, const snapshot_t *s) {
   }
   m->mapping_count = s->mapping_count;
   m->input_at = 0;
-  schedule_restore(&m->schedule, s->threads, s->thread_count, s->last, s->started);
+  schedule_restore(&m->schedule, &s->schedule);
 }
 
 // ---- called by the processor in traced mode ----

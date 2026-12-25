@@ -1,0 +1,133 @@
+Why: the race usually only shows as a wrong output.txt, which Maple detected by comparing files; the program now does that comparison itself after all threads are done (expected.txt comes from a build with all three PARSEC barrier fixes enabled).
+diff --git a/benchmarks/parsec-2.0/pkgs/kernels/streamcluster/src/streamcluster.cpp b/benchmarks/parsec-2.0/pkgs/kernels/streamcluster/src/streamcluster.cpp
+index 04cb291a..9c20f38b 100644
+--- a/benchmarks/parsec-2.0/pkgs/kernels/streamcluster/src/streamcluster.cpp
++++ b/benchmarks/parsec-2.0/pkgs/kernels/streamcluster/src/streamcluster.cpp
+@@ -1961,6 +1961,29 @@ void streamCluster( PStream* stream,
+   outcenterIDs( &centers, centerIDs, outfile);
+ }
+ 
++#ifndef SCTBENCH_REFERENCE
++static void check_output(const char* outfile)
++{
++  FILE* got = fopen(outfile, "rb");
++  FILE* want = fopen("expected.txt", "rb");
++  if (got == NULL || want == NULL) {
++    fprintf(stderr, "output check: cannot open %s or expected.txt\n", outfile);
++    exit(2);
++  }
++  int a, b;
++  do {
++    a = fgetc(got);
++    b = fgetc(want);
++    if (a != b) {
++      fprintf(stderr, "output check: %s differs from expected.txt\n", outfile);
++      abort();
++    }
++  } while (a != EOF);
++  fclose(got);
++  fclose(want);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+   char *outfilename = new char[MAXNAMESIZE];
+@@ -2032,6 +2055,9 @@ int main(int argc, char **argv)
+ #endif
+ 
+   streamCluster(stream, kmin, kmax, dim, chunksize, clustersize, outfilename );
++#ifndef SCTBENCH_REFERENCE
++  check_output(outfilename);
++#endif
+ 
+ #ifdef ENABLE_PARSEC_HOOKS
+   __parsec_roi_end();
+diff --git a/benchmarks/parsec-2.0/pkgs/kernels/streamcluster2/src/streamcluster.cpp b/benchmarks/parsec-2.0/pkgs/kernels/streamcluster2/src/streamcluster.cpp
+index 88547533..6d9adb8f 100644
+--- a/benchmarks/parsec-2.0/pkgs/kernels/streamcluster2/src/streamcluster.cpp
++++ b/benchmarks/parsec-2.0/pkgs/kernels/streamcluster2/src/streamcluster.cpp
+@@ -1961,6 +1961,29 @@ void streamCluster( PStream* stream,
+   outcenterIDs( &centers, centerIDs, outfile);
+ }
+ 
++#ifndef SCTBENCH_REFERENCE
++static void check_output(const char* outfile)
++{
++  FILE* got = fopen(outfile, "rb");
++  FILE* want = fopen("expected.txt", "rb");
++  if (got == NULL || want == NULL) {
++    fprintf(stderr, "output check: cannot open %s or expected.txt\n", outfile);
++    exit(2);
++  }
++  int a, b;
++  do {
++    a = fgetc(got);
++    b = fgetc(want);
++    if (a != b) {
++      fprintf(stderr, "output check: %s differs from expected.txt\n", outfile);
++      abort();
++    }
++  } while (a != EOF);
++  fclose(got);
++  fclose(want);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+   char *outfilename = new char[MAXNAMESIZE];
+@@ -2032,6 +2055,9 @@ int main(int argc, char **argv)
+ #endif
+ 
+   streamCluster(stream, kmin, kmax, dim, chunksize, clustersize, outfilename );
++#ifndef SCTBENCH_REFERENCE
++  check_output(outfilename);
++#endif
+ 
+ #ifdef ENABLE_PARSEC_HOOKS
+   __parsec_roi_end();
+diff --git a/benchmarks/parsec-2.0/pkgs/kernels/streamcluster3/src/streamcluster.cpp b/benchmarks/parsec-2.0/pkgs/kernels/streamcluster3/src/streamcluster.cpp
+index c9b782db..acf81e1b 100644
+--- a/benchmarks/parsec-2.0/pkgs/kernels/streamcluster3/src/streamcluster.cpp
++++ b/benchmarks/parsec-2.0/pkgs/kernels/streamcluster3/src/streamcluster.cpp
+@@ -1964,6 +1964,29 @@ void streamCluster( PStream* stream,
+   outcenterIDs( &centers, centerIDs, outfile);
+ }
+ 
++#ifndef SCTBENCH_REFERENCE
++static void check_output(const char* outfile)
++{
++  FILE* got = fopen(outfile, "rb");
++  FILE* want = fopen("expected.txt", "rb");
++  if (got == NULL || want == NULL) {
++    fprintf(stderr, "output check: cannot open %s or expected.txt\n", outfile);
++    exit(2);
++  }
++  int a, b;
++  do {
++    a = fgetc(got);
++    b = fgetc(want);
++    if (a != b) {
++      fprintf(stderr, "output check: %s differs from expected.txt\n", outfile);
++      abort();
++    }
++  } while (a != EOF);
++  fclose(got);
++  fclose(want);
++}
++#endif
++
+ int main(int argc, char **argv)
+ {
+   char *outfilename = new char[MAXNAMESIZE];
+@@ -2037,6 +2060,9 @@ int main(int argc, char **argv)
+ #endif
+ 
+   streamCluster(stream, kmin, kmax, dim, chunksize, clustersize, outfilename );
++#ifndef SCTBENCH_REFERENCE
++  check_output(outfilename);
++#endif
+ 
+ #ifdef ENABLE_PARSEC_HOOKS
+   __parsec_roi_end();

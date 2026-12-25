@@ -1,0 +1,18 @@
+Why: SpiderMonkey's thin locks need a compare-and-swap and have inline assembly only for x86 and a few others; __sync_bool_compare_and_swap has the same semantics as 'lock cmpxchg'.
+--- a/src/jslock.c
++++ b/src/jslock.c
+@@ -166,6 +166,14 @@
+     JS_ASSERT(ov != nv);
+     return compare_and_swap(w, ov, nv);
+ #endif
++}
++
++#elif defined(__riscv)
++
++static JS_INLINE int
++js_CompareAndSwap(jsword *w, jsword ov, jsword nv)
++{
++    return __sync_bool_compare_and_swap(w, ov, nv);
+ }
+ 
+ #elif defined(AIX)

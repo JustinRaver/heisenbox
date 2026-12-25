@@ -1,0 +1,57 @@
+Why: the bug (thread1 tears the trace library down while main is still tracing) is only a use-after-free, which does not fail by itself; an assertion on use of the freed table makes it visible. Also: main ended with 'return i', so every run exited with status 6.
+diff --git a/benchmarks/inspect_examples/ctrace-test.c b/benchmarks/inspect_examples/ctrace-test.c
+index e68661d0..6d9a6e0f 100644
+--- a/benchmarks/inspect_examples/ctrace-test.c
++++ b/benchmarks/inspect_examples/ctrace-test.c
+@@ -11,6 +11,7 @@
+ #include <pthread.h>
+ #include <semaphore.h>
+ #include <time.h>
++#include <assert.h>
+ 
+ #define _STDOUT		stdout
+ #define _STDERR		stderr
+@@ -424,6 +425,7 @@ static pthread_t _sid;			/* server thread id */
+ static int _serv_sockfd;		/* server socket */
+ static sem_t _startclient;		/* dont start client until server inited */
+ static int _initialised = 0;		/* static trace library initialised */
++static volatile int _freed = 0;
+ 
+ 
+ /* trace field sizes */ 
+@@ -574,6 +576,7 @@ void trc_end()
+ 		trc_stop_client();
+ 	}
+ 
++	_freed = 1;
+ 	for(i=0; i<THRDMAX; i++){
+ 		for(cur=_thread[i]; cur !=NULL; cur = next){
+ 			next = cur->next;
+@@ -1173,7 +1176,9 @@ void trc_trace(taction_t a, uint_t i, tlevel_t level, cchar_t *file, uint_t line
+ 	HASH_READ_ENTER();
+ 	
+ 	/* check for valid output stream and this thread is registered */
+-	if(!_fp || !(t = trc_thread(pthread_self()))){
++	t = trc_thread(pthread_self());
++	assert(!_freed); /* the table just walked must not have been freed */
++	if(!_fp || !t){
+ 		HASH_READ_EXIT();
+ 		return;
+ 	}
+@@ -1228,6 +1233,7 @@ void trc_trace(taction_t a, uint_t i, tlevel_t level, cchar_t *file, uint_t line
+                 }
+ 	}
+ 	else{
++		assert(!_freed);
+ 		fprintf(_fp, "%s", t->trace);
+ 		_msgs++;
+ 	}
+@@ -1373,7 +1379,7 @@ int main(int argc, char **argv)
+   TRC_REMOVE_THREAD(tid1);
+   pthread_join(tid2, NULL);
+   TRC_REMOVE_THREAD(tid2);
+-  TRC_RETURN(0, TRC0, ("%d", i), i); //if(_trc) trc_trace
++  TRC_RETURN(0, TRC0, ("%d", i), 0); //if(_trc) trc_trace
+   TRC_END();	
+ }
+ 

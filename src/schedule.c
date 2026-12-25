@@ -34,10 +34,10 @@ uint32_t points_add(points_t *p, uint64_t page, uint32_t slot) {
   return p->count - 1;
 }
 
-uint32_t machine_find_point(cpu_t *c, const code_page_t *page, uint32_t slot) {
-  const points_t *p = c->m->schedule.points;
-  if (!p) return NO_POINT;
-  uint32_t *at = map_get(&p->index, point_key(page->identity, slot));
+uint32_t machine_user_code(cpu_t *c, uint32_t slot) {
+  const schedule_t *s = &c->m->schedule;
+  if (s->coverage) coverage_code(s->coverage, c->page, slot);
+  uint32_t *at = s->points ? map_get(&s->points->index, point_key(c->page->identity, slot)) : NULL;
   return at ? *at - 1 : NO_POINT;
 }
 
@@ -51,62 +51,63 @@ void schedule_init(schedule_t *s) {
 
 // Forgets all counts. To be called while no run is under way; decoded code has to be flushed.
 void schedule_use_points(schedule_t *s, const points_t *points) {
-  size_t size = s->points ? (size_t)MAX_THREADS * s->points->count * sizeof *s->hits : 0;
-  if (size) munmap(s->hits, size);
+  if (s->hits) munmap(s->hits, (size_t)MAX_THREADS * s->point_count * sizeof *s->hits);
   free(s->totals);
+  free(s->contested);
   free(s->armed);
   s->points = points;
+  s->point_count = points->count;
   s->hits = NULL;
   s->totals = calloc(points->count + 1, sizeof *s->totals);
+  s->contested = calloc(points->count + 1, sizeof *s->contested);
   s->armed = calloc(points->count + 1, sizeof *s->armed);
-  if (!s->totals || !s->armed) abort();
+  if (!s->totals || !s->contested || !s->armed) abort();
   if (!points->count) return;
   s->hits = mmap(NULL, (size_t)MAX_THREADS * points->count * sizeof *s->hits, PROT_READ | PROT_WRITE,
                  MAP_PRIVATE | MAP_ANON, -1, 0);
   if (s->hits == MAP_FAILED) abort();
 }
 
-static void begin(schedule_t *s, enum mode mode) {
-  s->mode = mode;
-  s->log_count = s->choices = s->switches = s->endings = 0;
-  s->path = 0;
-  if (s->points) memset(s->armed, 0, s->points->count * sizeof *s->armed);
-}
-
 static int64_t random_priority(const schedule_t *s, const thread_t *t) {
   return (int64_t)(mix(s->plan.seed, t->name) >> 2) + 1;
-}
-
-void schedule_follow_default(schedule_t *s) { begin(s, FOLLOW_DEFAULT); }
-
-void schedule_follow_plan(schedule_t *s, const plan_t *plan) {
-  begin(s, FOLLOW_PLAN);
-  s->plan = *plan;
-  s->random = plan->seed;
-  s->lowest = 0;
-  for (uint32_t i = 0; i < s->thread_count; i++) s->threads[i].priority = random_priority(s, &s->threads[i]);
-  for (uint32_t i = 0; i < plan->alarms; i++) s->armed[plan->alarm[i].point] = true;
 }
 
 static uint64_t departure_key(uint32_t thread, uint32_t why, uint32_t point, uint32_t count) {
   return mix(mix(thread, (uint64_t)why << 32 | point), count);
 }
 
-void schedule_follow_list(schedule_t *s, const departure_t *list, uint32_t count) {
-  begin(s, FOLLOW_LIST);
-  s->list = list;
-  s->list_count = count;
+void schedule_follow(schedule_t *s, const plan_t *plan) {
+  s->plan = *plan;
+  s->log_count = s->switches = s->endings = 0;
+  s->choices = s->path = 0;
+  s->held = NOBODY;
+  s->favoured = 0;
+  s->passed = false;
+  s->random = plan->seed;
+  s->lowest = 0;
+  s->highest = INT64_MAX / 2;
+  for (uint32_t i = 0; i < s->thread_count; i++) s->threads[i].priority = random_priority(s, &s->threads[i]);
+  if (s->points) memset(s->armed, 0, s->point_count * sizeof *s->armed);
+  for (uint32_t i = 0; i < plan->alarms; i++) {
+    if (plan->alarm[i].point == NO_POINT) continue;
+    s->armed[plan->alarm[i].point] = true;
+    if (plan->alarm[i].until != NO_POINT) s->armed[plan->alarm[i].until] = true;
+  }
   map_clear(&s->list_index);
-  for (uint32_t i = 0; i < count; i++) {
-    const departure_t *d = &list[i];
+  for (uint32_t i = 0; i < plan->count; i++) {
+    const departure_t *d = &plan->list[i];
     *map_put(&s->list_index, departure_key(d->thread, d->why, d->point, d->count)) = i + 1;
-    if (d->why == WHY_POINT && d->point < s->points->count) s->armed[d->point] = true;
+    if (d->why == WHY_POINT && d->point < s->point_count) s->armed[d->point] = true;
   }
 }
 
+static bool list_is_over(const schedule_t *s) { return s->plan.handover && s->choices >= s->plan.handover; }
+static bool rule_applies(const schedule_t *s) { return !s->plan.handover || list_is_over(s); }
+
 static const departure_t *find_departure(const schedule_t *s, uint32_t thread, uint32_t why, uint32_t point, uint32_t count) {
+  if (!s->plan.count || list_is_over(s)) return NULL;
   uint32_t *at = map_get(&s->list_index, departure_key(thread, why, point, count));
-  return at ? &s->list[*at - 1] : NULL;
+  return at ? &s->plan.list[*at - 1] : NULL;
 }
 
 // ---- threads ----
@@ -123,7 +124,7 @@ static void thread_created(schedule_t *s, uint64_t task, int32_t pid, int32_t pr
   *t = (thread_t){.task = task, .comm = comm, .pid = pid, .process = process, .system = pid == 1};
   t->parent = parent ? (uint32_t)(parent - s->threads) : NOBODY;
   t->name = (uint32_t)mix(parent ? parent->name : 0, parent ? ++parent->children : 0);
-  if (s->mode == FOLLOW_PLAN) t->priority = random_priority(s, t);
+  t->priority = random_priority(s, t);
   *map_put(&s->by_task, task) = s->thread_count;
 }
 
@@ -134,16 +135,28 @@ void schedule_start(schedule_t *s) {
     if (s->threads[i].system) s->last = i;
 }
 
-void schedule_restore(schedule_t *s, const thread_t *threads, uint32_t count, uint32_t last, bool started) {
-  if (s->hits) memset(s->hits, 0, (size_t)s->thread_count * s->points->count * sizeof *s->hits);
-  if (s->totals) memset(s->totals, 0, s->points->count * sizeof *s->totals);
-  memcpy(s->threads, threads, count * sizeof *threads);
-  s->thread_count = count;
-  s->last = last;
-  s->started = started;
+void schedule_save(const schedule_t *s, schedule_saved_t *saved) {
+  *saved = (schedule_saved_t){.threads = malloc(s->thread_count * sizeof *s->threads + 1), .thread_count = s->thread_count, .last = s->last,
+                              .started = s->started, .yielded = s->yielded, .woke = s->woke, .begun_at = s->begun_at};
+  if (!saved->threads) abort();
+  memcpy(saved->threads, s->threads, s->thread_count * sizeof *s->threads);
+}
+
+void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
+  if (s->hits) memset(s->hits, 0, (size_t)s->thread_count * s->point_count * sizeof *s->hits);
+  if (s->totals) memset(s->totals, 0, s->point_count * sizeof *s->totals);
+  if (s->contested) memset(s->contested, 0, s->point_count * sizeof *s->contested);
+  memcpy(s->threads, saved->threads, saved->thread_count * sizeof *s->threads);
+  s->thread_count = saved->thread_count;
+  s->last = saved->last;
+  s->runnable = 1;
+  s->started = saved->started;
+  s->begun_at = saved->begun_at;
   map_clear(&s->by_task);
-  for (uint32_t i = 0; i < count; i++) *map_put(&s->by_task, threads[i].task) = i + 1;
-  s->interrupted = s->yielded = s->woke = false;
+  for (uint32_t i = 0; i < s->thread_count; i++) *map_put(&s->by_task, s->threads[i].task) = i + 1;
+  s->interrupted = false;
+  s->yielded = saved->yielded;
+  s->woke = saved->woke;
   s->delay = 0;
 }
 
@@ -178,20 +191,35 @@ static uint32_t next_in_order(const uint32_t *runnable, uint32_t n, uint32_t las
   return last != NOBODY && after != NOBODY ? after : first;
 }
 
-static uint32_t follow_plan(schedule_t *s, const uint32_t *runnable, uint32_t n, enum why why, bool gives_way, uint32_t dull) {
-  if (s->plan.rule == RULE_ORDER) return why == WHY_POINT ? next_in_order(runnable, n, s->last) : dull;
-  if (s->plan.rule == RULE_WALK) {
-    if (!gives_way && why != WHY_BLOCK && next_random(&s->random) % 4) return s->last;
-    uint32_t others = 0, other[n];
-    for (uint32_t i = 0; i < n; i++)
-      if (runnable[i] != s->last) other[others++] = runnable[i];
-    return others ? other[next_random(&s->random) % others] : s->last;
+static uint32_t random_other(schedule_t *s, const uint32_t *runnable, uint32_t n) {
+  uint32_t others = 0, other[n];
+  for (uint32_t i = 0; i < n; i++)
+    if (runnable[i] != s->last) other[others++] = runnable[i];
+  return others ? other[next_random(&s->random) % others] : s->last;
+}
+
+static uint32_t follow_rule(schedule_t *s, const uint32_t *runnable, uint32_t n, enum why why, bool gives_way, uint32_t dull) {
+  uint32_t wanted = s->passed ? s->threads[s->held].name : s->favoured;
+  for (uint32_t i = 0; wanted && i < n; i++) {
+    if (s->threads[runnable[i]].name != wanted) continue;
+    if (gives_way && runnable[i] != s->held) s->threads[s->last].priority = --s->lowest;
+    s->threads[runnable[i]].priority = ++s->highest;
+    return runnable[i];
   }
-  if (gives_way) s->threads[s->last].priority = --s->lowest;
-  uint32_t best = runnable[0];
-  for (uint32_t i = 1; i < n; i++)
-    if (s->threads[runnable[i]].priority > s->threads[best].priority) best = runnable[i];
-  return best;
+  for (uint32_t i = 0; i < s->plan.alarms; i++)
+    if (s->plan.alarm[i].point == NO_POINT && s->plan.alarm[i].hit == s->choices) return random_other(s, runnable, n);
+  if (!rule_applies(s)) return dull;
+  if (s->plan.rule == RULE_PRIORITY) {
+    if (gives_way) s->threads[s->last].priority = --s->lowest;
+    uint32_t best = runnable[0];
+    for (uint32_t i = 1; i < n; i++)
+      if (s->threads[runnable[i]].priority > s->threads[best].priority) best = runnable[i];
+    return best;
+  }
+  if (s->plan.rule == RULE_ORDER && why != WHY_POINT) return dull;
+  if (s->plan.rule == RULE_ORDER && !s->plan.seed) return next_in_order(runnable, n, s->last);
+  if (!gives_way && why != WHY_BLOCK && next_random(&s->random) % 4) return s->last;
+  return random_other(s, runnable, n);
 }
 
 static void log_departure(schedule_t *s, departure_t d) {
@@ -215,23 +243,22 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   if (n == 1) {
     // Nothing to choose. A delay still has to be written down.
     if (s->record && s->interrupted && s->delay)
-      log_departure(s, (departure_t){last->name, last->name, WHY_POINT, s->point, s->hits[(size_t)s->last * s->points->count + s->point], s->delay});
+      log_departure(s, (departure_t){last->name, last->name, WHY_POINT, s->point, s->hits[(size_t)s->last * s->point_count + s->point], s->delay});
     return runnable[0];
   }
 
+  if (!s->begun_at) s->begun_at = m->cpu.icount;
   s->choices++;
   bool gives_way = why == WHY_POINT || why == WHY_YIELD || (why == WHY_TICK && last->ticks >= SPINNING);
   uint32_t dull = can_go_on && (!gives_way || why == WHY_POINT) ? s->last : next_in_order(runnable, n, s->last);
 
-  uint32_t count = why == WHY_POINT ? s->hits[(size_t)s->last * s->points->count + s->point] : ++last->met[why];
+  uint32_t count = why == WHY_POINT ? s->hits[(size_t)s->last * s->point_count + s->point] : ++last->met[why];
   uint32_t point = why == WHY_POINT ? s->point : 0, choice = dull;
-  if (s->mode == FOLLOW_PLAN) {
-    choice = follow_plan(s, runnable, n, why, gives_way, dull);
-  } else if (s->mode == FOLLOW_LIST) {
-    const departure_t *d = find_departure(s, last->name, why, point, count);
-    for (uint32_t i = 0; d && i < n; i++)
-      if (s->threads[runnable[i]].name == d->next) choice = runnable[i];
-  }
+  const departure_t *d = find_departure(s, last->name, why, point, count);
+  if (!d) choice = follow_rule(s, runnable, n, why, gives_way, dull);
+  for (uint32_t i = 0; d && i < n; i++)
+    if (s->threads[runnable[i]].name == d->next) choice = runnable[i];
+  s->path = mix(s->path, mix(departure_key(last->name, why, point, count), s->threads[choice].name));
   if (s->record && (choice != dull || (why == WHY_POINT && s->delay)))
     log_departure(s, (departure_t){last->name, s->threads[choice].name, why, point, count, why == WHY_POINT ? s->delay : 0});
   made->dull = dull;
@@ -251,11 +278,15 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
   choice_t made;
   uint32_t chosen = choose(m, runnable, (uint32_t)count, &made);
   made.to = chosen;
-  s->path = mix(s->path, s->threads[chosen].name);
   if (chosen != s->last) {
     s->switches++;
     s->threads[chosen].ticks = 0;
   }
+  if (chosen == s->held || s->passed) s->held = NOBODY;
+  s->passed = false;
+  s->favoured = 0;
+  s->runnable = (uint32_t)count;
+  s->last_choice = machine_time(m);
   if (m->observer && m->observer->choice) m->observer->choice(m->observer, m, &made);
   s->last = chosen;
   s->interrupted = s->yielded = s->woke = false;
@@ -267,33 +298,69 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
 
 // ---- points, met by the processor ----
 
-bool machine_point(cpu_t *c, uint32_t point, uint64_t pc) {
+// The instruction at the point is about to be executed.
+static void note_touch(cpu_t *c, const behind_t *b, const op_t *op, uint32_t thread) {
+  coverage_t *v = c->m->schedule.coverage;
+  if (b->touch == TOUCH_KERNEL) {
+    // All calls touch one place, so that every change of threads between two of them counts.
+    coverage_touch(v, NEVER, thread, UINT32_MAX - (uint32_t)c->x[17], true);
+    return;
+  }
+  uint64_t va = c->x[op->rs1] + (b->touch == TOUCH_ATOMIC ? 0 : (uint64_t)(int64_t)op->imm), pa;
+  const tlb_entry_t *e = &c->data->read[TLB_INDEX(va)];
+  if (e->tag == (va & PAGE_MASK)) pa = va + e->add - (uint64_t)c->ram;
+  else if (cpu_translate_quiet(c, c->satp, va, &pa)) pa -= RAM_BASE;
+  else return;
+  coverage_touch(v, pa >> 3, thread, b->point, b->touch != TOUCH_READ);
+}
+
+// Whether the plan wants the thread to give way here, and how much time shall pass.
+static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, uint64_t *delay) {
+  uint64_t total = ++s->totals[point], contested = s->contested[point] += s->runnable > 1;
+  if (s->passed) return true;
+  if (s->armed[point]) {
+    const departure_t *d = find_departure(s, s->threads[self].name, WHY_POINT, point, hit);
+    if (d) {
+      *delay = d->delay;
+      return true;
+    }
+    // The thread still has to execute this instruction. It is stopped at the next point.
+    if (s->held != NOBODY && s->held != self && s->until == point) s->passed = true;
+    for (uint32_t i = 0; i < s->plan.alarms; i++) {
+      if (s->plan.alarm[i].point != point) continue;
+      if (s->plan.alarm[i].delay ? s->plan.alarm[i].hit != total : s->plan.alarm[i].hit != contested || s->runnable < 2) continue;
+      *delay = s->plan.alarm[i].delay;
+      if (s->plan.alarm[i].until != NO_POINT && s->held == NOBODY) {
+        s->held = self;
+        s->until = s->plan.alarm[i].until;
+        s->favoured = s->plan.alarm[i].by;
+      }
+      return true;
+    }
+  }
+  return s->plan.rule == RULE_WALK && rule_applies(s) && next_random(&s->random) % s->plan.walk == 0;
+}
+
+bool machine_point(cpu_t *c, const behind_t *b, const op_t *op, uint64_t pc) {
   schedule_t *s = &c->m->schedule;
-  thread_t *t = schedule_find(s, c->sscratch);
-  if (!s->started || !t || t->system) return false;
+  if (!s->begun_at) return false;
+  thread_t *t = &s->threads[s->last];
+  if (t->task != c->sscratch && !(t = schedule_find(s, c->sscratch))) return false;
+  if (t->system) return false;
+  uint32_t self = (uint32_t)(t - s->threads);
   if (t->resume_at == pc) {
     t->resume_at = 0;
-    return false;
-  }
-  uint32_t hit = ++s->hits[(size_t)(t - s->threads) * s->points->count + point];
-  uint64_t total = ++s->totals[point], delay = 0;
-  bool stop = false;
-  if (s->mode == FOLLOW_LIST && s->armed[point]) {
-    const departure_t *d = find_departure(s, t->name, WHY_POINT, point, hit);
-    stop = d != NULL;
-    delay = d ? d->delay : 0;
-  } else if (s->mode == FOLLOW_PLAN) {
-    for (uint32_t i = 0; s->armed[point] && i < s->plan.alarms; i++) {
-      if (s->plan.alarm[i].point != point || s->plan.alarm[i].hit != total) continue;
-      stop = true;
-      delay = s->plan.alarm[i].delay;
+  } else {
+    uint32_t hit = ++s->hits[(size_t)self * s->point_count + b->point];
+    uint64_t delay = 0;
+    if (is_stop(s, self, b->point, hit, &delay)) {
+      t->resume_at = pc;
+      s->interrupted = true;
+      s->point = b->point;
+      s->delay = delay;
+      return true;
     }
-    if (s->plan.rule == RULE_WALK && next_random(&s->random) % s->plan.walk == 0) stop = true;
   }
-  if (!stop) return false;
-  t->resume_at = pc;
-  s->interrupted = true;
-  s->point = point;
-  s->delay = delay;
-  return true;
+  if (s->coverage) note_touch(c, b, op, self);
+  return false;
 }

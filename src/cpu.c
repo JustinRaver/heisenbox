@@ -299,6 +299,17 @@ static uint32_t raw_insn(const code_page_t *page, const op_t *op) {
   return insn;
 }
 
+// Of a 32-bit instruction, or a compressed one that was expanded to that form.
+static uint8_t what_it_touches(uint32_t insn) {
+  switch (insn & 0x7f) {
+    case 0x03: case 0x07: return TOUCH_READ;
+    case 0x23: case 0x27: return TOUCH_WRITE;
+    case 0x2f: return TOUCH_ATOMIC;
+    case 0x73: return insn == 0x73 ? TOUCH_KERNEL : TOUCH_NOTHING;
+    default: return TOUCH_NOTHING;
+  }
+}
+
 #define TRACED 0
 #define FN(name) name
 #include "interp.inc"

@@ -14,6 +14,9 @@ static const char *signal_name(int number) {
   return number > 0 && number <= 15 ? names[number] : "a signal";
 }
 
+// The guest kernel itself has something to do every few seconds, so its clock goes on.
+static bool everyone_waits(const outcome_t *o) { return o->reason == STOP_IDLE || o->quiet > 10000000000; }
+
 const char *outcome_text(const outcome_t *o, char *buffer, size_t size) {
   switch (o->reason) {
     case STOP_EXIT:
@@ -21,7 +24,7 @@ const char *outcome_text(const outcome_t *o, char *buffer, size_t size) {
       else snprintf(buffer, size, "exit code %d", (int)(o->exit_code >> 8 & 0xff));
       break;
     case STOP_IDLE:
-    case STOP_LATE: snprintf(buffer, size, "hangs: no thread can go on"); break;
+    case STOP_LATE: snprintf(buffer, size, "%s", everyone_waits(o) ? "hangs: every thread waits" : "hangs: not finished when its time was over"); break;
     case STOP_LIMIT: snprintf(buffer, size, "hangs: it keeps running and gets nowhere"); break;
     default: snprintf(buffer, size, "the guest system has stopped"); break;
   }
@@ -225,7 +228,10 @@ static void print_end(const story_t *s, FILE *out, bool color) {
     const trace_t *stack = &s->actors[s->culprit].stack;
     if (stack->count && stack->frame[stack->own].file) print_stack(stack, 0, out, "    ");
   } else if (s->outcome.reason != STOP_EXIT) {
-    fprintf(out, "  %s%s%s\n", red(color), s->outcome.reason == STOP_LIMIT ? "The program keeps running and gets nowhere:" : "No thread can go on:", plain(color));
+    const char *state = s->outcome.reason == STOP_LIMIT ? "The program keeps running and gets nowhere:"
+                        : everyone_waits(&s->outcome)   ? "Every thread waits:"
+                                                        : "When its time was over:";
+    fprintf(out, "  %s%s%s\n", red(color), state, plain(color));
     for (uint32_t i = 0; i < s->actor_count; i++) {
       if (!s->actors[i].number || !s->actors[i].alive) continue;
       const trace_t *stack = &s->actors[i].stack;

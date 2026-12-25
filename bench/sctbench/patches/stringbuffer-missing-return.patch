@@ -1,0 +1,13 @@
+Why: thread_main has no return statement; in C++ that is undefined behaviour and g++ at -O1 lets execution run into the next function.
+diff --git a/benchmarks/conc-bugs/stringbuffer-jdk1.4/main.cpp b/benchmarks/conc-bugs/stringbuffer-jdk1.4/main.cpp
+index 18340116..c8133a6f 100644
+--- a/benchmarks/conc-bugs/stringbuffer-jdk1.4/main.cpp
++++ b/benchmarks/conc-bugs/stringbuffer-jdk1.4/main.cpp
+@@ -10,6 +10,7 @@ void *thread_main(void *args) {
+     buffer->erase(0, 3);
+     buffer->append("abc");
+   //}
++  return NULL;
+ }
+ 
+ int main(int argc, char *argv[]) {

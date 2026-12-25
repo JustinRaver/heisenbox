@@ -1,0 +1,14 @@
+Why: with 'void main' the exit status of a run that does not hit the bug is whatever is left in the return register; 'int main' returns 0.
+diff --git a/benchmarks/concurrent-software-benchmarks/bluetooth_driver_bad.c b/benchmarks/concurrent-software-benchmarks/bluetooth_driver_bad.c
+index ed7a1827..1e13c89d 100644
+--- a/benchmarks/concurrent-software-benchmarks/bluetooth_driver_bad.c
++++ b/benchmarks/concurrent-software-benchmarks/bluetooth_driver_bad.c
+@@ -68,7 +68,7 @@ void* BCSP_PnpStop(void* arg)
+   }
+ }
+ 
+-void main() 
++int main() 
+ {
+   pthread_t id;
+   DEVICE_EXTENSION e;

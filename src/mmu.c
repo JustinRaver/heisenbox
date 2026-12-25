@@ -158,6 +158,7 @@ code_page_t *mmu_code_page(cpu_t *c, uint64_t pa, handler_t *decode, handler_t *
   page->cross_insn = 0;
   page->cross_fn = NULL;
   page->behind = NULL;
+  page->decode = decode;
   page->identity = page_identity(page->data);
   c->code[pfn] = page;
   c->code_pages++;

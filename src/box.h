@@ -1,0 +1,56 @@
+// The program under test in a machine, ready to be run again and again from one snapshot.
+#ifndef HEISENBOX_BOX_H
+#define HEISENBOX_BOX_H
+
+#include "machine.h"
+
+#define MOST_WORKERS 256
+
+typedef struct {
+  enum stop_reason reason;
+  int64_t exit_code;      // as wait() reports it
+  uint64_t instructions;
+  uint64_t path;          // hash of who ran in what order
+  uint64_t choices;       // how often there was more than one thread to choose from
+  uint64_t quiet;         // for how long no thread had run at the end, on the machine's clock
+} outcome_t;
+
+typedef struct {
+  machine_t *m;
+  snapshot_t *start;      // where every run begins
+  uint64_t start_count, start_time;  // the moment before the test runs
+  uint64_t skipped;       // instructions from there to `start`
+  points_t points;
+  uint64_t instruction_limit;
+  uint64_t time_limit;    // on the machine's clock, in nanoseconds
+  int workers;
+} box_t;
+
+typedef struct {
+  departure_t *list;
+  uint32_t count;
+} departures_t;
+
+// Takes over a machine that has stopped with STOP_START.
+void box_init(box_t *b, machine_t *m, int workers);
+
+// All runs are the same until there is something to choose for the first time. From now on
+// they begin right before that moment.
+void box_skip_start(box_t *b);
+
+// Runs the test once from the start.
+outcome_t box_run(box_t *b, const plan_t *plan);
+bool outcome_fails(const outcome_t *o);
+bool outcome_same(const outcome_t *a, const outcome_t *b);
+
+// Runs a plan and returns the departures from the default order that it led to.
+departures_t box_record(box_t *b, const plan_t *plan, outcome_t *outcome);
+
+// Runs the jobs 0 to count-1 in worker processes, which see the state of this moment and
+// leave nothing behind but what they write to shared memory. Returns the lowest number whose
+// job returned true, or count. Jobs above that number may not have run.
+typedef bool job_t(box_t *b, void *context, uint64_t job);
+uint64_t box_run_jobs(box_t *b, uint64_t count, job_t *job, void *context);
+void *shared_memory(size_t size);
+
+#endif
