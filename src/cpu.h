@@ -87,6 +87,7 @@ struct code_page {
   uint32_t pfn;
   uint32_t cross_insn;     // the instruction that spans the end of this page, when last seen
   handler_t *cross_fn;
+  uint32_t cross_point;    // the scheduling point before it
   uint64_t identity;       // hash of the contents, names the page independent of its address
   behind_t *behind;        // by slot, null if the page has no scheduling point
   handler_t *decode;       // what a slot holds before it is decoded

@@ -6,7 +6,7 @@ set -eu
 musl=/usr/lib/riscv64-linux-musl
 mkdir -p /tmp/programs
 for source in *.c; do
-  riscv64-linux-gnu-gcc -g -O1 -static -nostdinc -isystem /usr/include/riscv64-linux-musl \
+  riscv64-linux-gnu-gcc -g -O2 -static -nostdinc -isystem /usr/include/riscv64-linux-musl \
     -isystem "$(riscv64-linux-gnu-gcc -print-file-name=include)" -nostdlib -Wl,--build-id=none \
     -o "/tmp/programs/${source%.c}" $musl/crt1.o $musl/crti.o "$source" -L$musl -lc -lgcc -lgcc_eh $musl/crtn.o
 done

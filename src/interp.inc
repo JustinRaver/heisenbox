@@ -170,19 +170,21 @@ BRANCH(bge, (int64_t)a >= (int64_t)b)
 BRANCH(bltu, a < b)
 BRANCH(bgeu, a >= b)
 
-// The registers tell calls and returns apart: a call leaves the way back in x1.
+// The registers tell calls and returns apart: a call leaves the way back in x1. Any other jump
+// may lead to a function too, by way of a stub for a shared library or as the last thing that
+// a function does.
 
 BOTH(jal_near, uint64_t back = PC() + 2 * L; X(op->rd) = back;
      if (op->rd == 1) TRACE_CALL(PC() + 2 * (uint64_t)(int64_t)op->imm, back);
      NEXT(op->imm);)
-BOTH(j_near, NEXT(op->imm);)
+BOTH(j_near, TRACE_CALL(PC() + 2 * (uint64_t)(int64_t)op->imm, PC() + 2 * (uint64_t)(int64_t)op->imm);
+     NEXT(op->imm);)
 BOTH(jal_far, uint64_t pc = PC(); X(op->rd) = pc + 2 * L; c->pc = pc + (uint64_t)(int64_t)op->imm;
-     if (op->rd == 1) TRACE_CALL(c->pc, pc + 2 * L);
+     TRACE_CALL(c->pc, op->rd == 1 ? pc + 2 * L : c->pc);
      n--; GO(jump);)
-BOTH(jalr, uint64_t to = (X(op->rs1) + (uint64_t)(int64_t)op->imm) & ~1ull; bool returns = op->rd == 32 && op->rs1 == 1;
+BOTH(jalr, uint64_t to = (X(op->rs1) + (uint64_t)(int64_t)op->imm) & ~1ull;
      X(op->rd) = PC() + 2 * L;
-     if (op->rd == 1 || returns) TRACE_CALL(to, returns ? 0 : PC() + 2 * L);
-     else if (op->rd == 6) TRACE_CALL(to, to);  // on the way to a shared library
+     TRACE_CALL(to, op->rd == 1 ? PC() + 2 * L : op->rd == 32 && op->rs1 == 1 ? 0 : to);
      if (likely(to - c->page_va < PAGE_SIZE)) {
        op = &c->page->ops[(to & (PAGE_SIZE - 1)) >> 1];
        if (unlikely(--n < 0)) GO(stop);
@@ -625,8 +627,17 @@ static void FN(decode_insn)(op_t *o, uint32_t insn, uint32_t slot, bool wide) {
   }
 }
 
+static void FN(put_point_before)(cpu_t *c, op_t *o, uint32_t number, uint32_t insn) {
+  if (number == NO_POINT) return;
+  if (!c->page->behind) c->page->behind = calloc(SLOTS, sizeof *c->page->behind);
+  if (!c->page->behind) abort();
+  c->page->behind[o - c->page->ops] = (behind_t){o->fn, number, what_it_touches(insn)};
+  o->fn = FN(point);
+}
+
 // The instruction spans two pages. What follows on the next page depends on the mapping in
-// force, so it is checked each time.
+// force, so it is checked each time. A point comes after that check: a thread that has to
+// fetch the page first has not reached the instruction yet.
 H(cross) {
   uint64_t pa, next = c->page_va + PAGE_SIZE;
   uint16_t low, high;
@@ -642,15 +653,17 @@ H(cross) {
   if (insn != c->page->cross_insn || !c->page->cross_fn) {
     op_t *slot = &c->page->ops[SLOTS - 1];
     FN(decode_insn)(slot, insn, SLOTS - 1, true);
+    if (!slot->fn) slot->fn = FN(illegal);
+    FN(put_point_before)(c, slot, c->page->cross_point, insn);
     c->page->cross_insn = insn;
-    c->page->cross_fn = slot->fn ? slot->fn : FN(illegal);
+    c->page->cross_fn = slot->fn;
     slot->fn = FN(cross);
   }
   MUSTTAIL return c->page->cross_fn(op, c, n);
 }
 
 H(decode) {
-  uint32_t slot = (uint32_t)(op - c->page->ops), insn = 0;
+  uint32_t slot = (uint32_t)(op - c->page->ops), insn = 0, number = c->prv == PRV_U ? machine_user_code(c, slot) : NO_POINT;
   op_t *o = &c->page->ops[slot];
   uint16_t half;
   memcpy(&half, c->page->data + slot * 2, 2);
@@ -659,21 +672,16 @@ H(decode) {
     if (insn) FN(decode_insn)(o, insn, slot, false);
     if (!insn || !o->fn) o->fn = FN(illegal);
   } else if (slot == SLOTS - 1) {
+    c->page->cross_point = number;
+    c->page->cross_fn = NULL;
     o->fn = FN(cross);
+    DISPATCH();
   } else {
     memcpy(&insn, c->page->data + slot * 2, 4);
     FN(decode_insn)(o, insn, slot, true);
     if (!o->fn) o->fn = FN(illegal);
   }
-  if (c->prv == PRV_U) {
-    uint32_t number = machine_user_code(c, slot);
-    if (number != NO_POINT) {
-      if (!c->page->behind) c->page->behind = calloc(SLOTS, sizeof *c->page->behind);
-      if (!c->page->behind) abort();
-      c->page->behind[slot] = (behind_t){o->fn, number, what_it_touches(insn)};
-      o->fn = FN(point);
-    }
-  }
+  FN(put_point_before)(c, o, number, insn);
   DISPATCH();
 }
 

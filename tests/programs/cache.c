@@ -16,14 +16,19 @@ static entry_t *make_entry(long size) {
   return e;
 }
 
+// Ends with a jump to free instead of a call, if the compiler optimizes.
+__attribute__((noinline)) static void drop(entry_t *e) {
+  e->size = -1;
+  free(e);
+}
+
 static void *replace(void *x) {
   entry_t *fresh = make_entry(2);
   pthread_mutex_lock(&lock);
   entry_t *old = cached;
   cached = fresh;
   pthread_mutex_unlock(&lock);
-  old->size = -1;
-  free(old);
+  drop(old);
   return x;
 }
 

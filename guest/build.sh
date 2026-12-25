@@ -15,7 +15,8 @@ fi
 cmp -s /guest/kernel/heisenbox.h $T/include/linux/heisenbox.h || cp /guest/kernel/heisenbox.h $T/include/linux/heisenbox.h
 cmp -s /guest/kernel/heisenbox.c $T/kernel/heisenbox.c || cp /guest/kernel/heisenbox.c $T/kernel/heisenbox.c
 cd $T
-export ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- KBUILD_BUILD_TIMESTAMP='2026-01-01' KBUILD_BUILD_USER=heisenbox KBUILD_BUILD_HOST=heisenbox
+export ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- 
+export KBUILD_BUILD_TIMESTAMP='2026-01-01' KBUILD_BUILD_VERSION=1 KBUILD_BUILD_USER=heisenbox KBUILD_BUILD_HOST=heisenbox
 make -s -C tools/include/nolibc headers_standalone OUTPUT=/build/nolibc/ >/dev/null
 riscv64-linux-gnu-gcc -Os -Wall -Wextra -static -nostdlib -fno-stack-protector -fno-asynchronous-unwind-tables \
   -I/build/nolibc/sysroot/include -o /build/agent /guest/agent.c -lgcc
@@ -35,5 +36,5 @@ while read -r l; do case "$l" in
 esac; done < /guest/kernel/fragment.config
 make -s -j"$(nproc)" Image
 cp arch/riscv/boot/Image /out/guest.img
-cp System.map .config /out/
-ls -l /out/guest.img
+cp System.map /out/guest.map
+sha256sum /out/guest.img
