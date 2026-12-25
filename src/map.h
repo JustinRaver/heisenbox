@@ -15,8 +15,9 @@ typedef struct {
   uint32_t used, cap;
 } map_t;
 
+// The first multiplication keeps mix(1, 2) and mix(2, 1) apart, also for small numbers.
 static inline uint64_t mix(uint64_t h, uint64_t v) {
-  h = (h ^ v) * 0xff51afd7ed558ccdull;
+  h = (h * 0x9e3779b97f4a7c15ull ^ v) * 0xff51afd7ed558ccdull;
   h = (h ^ h >> 33) * 0xc4ceb9fe1a85ec53ull;
   return h ^ h >> 33;
 }
@@ -30,7 +31,7 @@ static inline struct map_entry *map_slot(const map_t *m, uint64_t key) {
 // Returns null if the key is not there.
 static inline uint32_t *map_get(const map_t *m, uint64_t key) {
   if (!m->cap) return NULL;
-  struct map_entry *e = map_slot(m, key ? key : 1);
+  struct map_entry *e = map_slot(m, key ? key : UINT64_MAX);
   return e->key ? &e->value : NULL;
 }
 
@@ -45,9 +46,9 @@ static inline uint32_t *map_put(map_t *m, uint64_t key) {
     free(m->entries);
     *m = bigger;
   }
-  struct map_entry *e = map_slot(m, key ? key : 1);
+  struct map_entry *e = map_slot(m, key ? key : UINT64_MAX);
   if (!e->key) {
-    e->key = key ? key : 1;
+    e->key = key ? key : UINT64_MAX;
     m->used++;
   }
   return &e->value;

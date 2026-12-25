@@ -16,7 +16,7 @@ void text_append(text_t *t, const char *data, size_t len) {
     t->data = realloc(t->data, t->cap);
     if (!t->data) abort();
   }
-  memcpy(t->data + t->len, data, len);
+  if (len) memcpy(t->data + t->len, data, len);
   t->len += len;
   t->data[t->len] = 0;
 }
