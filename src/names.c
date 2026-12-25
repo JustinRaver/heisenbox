@@ -80,18 +80,28 @@ static const mapping_t *find_mapping(const names_t *n, uint32_t thread, uint64_t
   return NULL;
 }
 
-frame_t name_code(const names_t *n, uint32_t thread, uint64_t pc) {
+// The functions at an address, the innermost inlined one first. There is always at least one.
+static uint32_t name_functions(const names_t *n, uint32_t thread, uint64_t pc, frame_t *out, uint32_t most) {
   const mapping_t *a = find_mapping(n, thread, pc);
-  if (!a || a->path >= n->files->count) return (frame_t){.offset = pc};
+  if (!a || a->path >= n->files->count) {
+    *out = (frame_t){.offset = pc};
+    return 1;
+  }
   const file_t *file = &n->files->list[a->path];
-  frame_t f = {.object = copy_text(file->path), .offset = pc - a->start + a->offset};
-  uint64_t address;
-  place_t place;
-  if (!file->symbols || !symbols_address(file->symbols, f.offset, &address)) return f;
-  if (!symbols_place(file->symbols, address, &place)) return f;
-  f.function = copy_text(place.function);
-  f.file = copy_text(place.file);
-  f.line = place.line;
+  uint64_t offset = pc - a->start + a->offset, address;
+  place_t place[MAX_FRAMES] = {0};
+  uint32_t count = 0;
+  if (file->symbols && symbols_address(file->symbols, offset, &address)) count = symbols_frames(file->symbols, address, place, most);
+  if (!count) count = 1;
+  for (uint32_t i = 0; i < count; i++)
+    out[i] = (frame_t){.function = copy_text(place[i].function), .file = copy_text(place[i].file), .line = place[i].line,
+                       .object = copy_text(file->path), .offset = offset};
+  return count;
+}
+
+frame_t name_code(const names_t *n, uint32_t thread, uint64_t pc) {
+  frame_t f;
+  name_functions(n, thread, pc, &f, 1);
   return f;
 }
 
@@ -104,9 +114,10 @@ bool has_source(const names_t *n, uint32_t thread, uint64_t pc) {
 
 trace_t name_stack(const names_t *n, uint32_t thread, uint64_t pc, const uint64_t *back, uint32_t depth) {
   trace_t s = {0};
-  s.frame[s.count++] = name_code(n, thread, pc);
+  s.count = name_functions(n, thread, pc, s.frame, MAX_FRAMES);
   // A return address points behind the call. One byte before it is still the call.
-  for (uint32_t i = 0; i < depth && s.count < MAX_FRAMES; i++) s.frame[s.count++] = name_code(n, thread, back[i] - 1);
+  for (uint32_t i = 0; i < depth && s.count < MAX_FRAMES; i++)
+    s.count += name_functions(n, thread, back[i] - 1, &s.frame[s.count], MAX_FRAMES - s.count);
   while (s.own < s.count && !s.frame[s.own].file) s.own++;
   if (s.own == s.count)
     for (s.own = 0; s.own < s.count - 1 && !s.frame[s.own].function;) s.own++;

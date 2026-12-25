@@ -92,7 +92,7 @@ def use_after_free(box):
     equal([(s['thread'], s['access'], s['memory']) for s in late], [(2, 'read', 'block A')])
     block = failure['blocks'][0]
     equal((block['size'], block['allocated_by'], block['freed_by']), (16, 1, 3))
-    equal([f['function'] for f in block['stack'] if f['file']][-1], 'main')
+    equal([f['function'] for f in block['stack'] if f['file']], ['make_entry', 'main'])
     equal([f['function'] for f in block['freed_stack'] if f['file']], ['replace'])
 
 
