@@ -43,6 +43,12 @@ uint32_t symbols_frames(symbols_t *s, uint64_t address, place_t *out, uint32_t m
 // The data object that contains the address. False if none does.
 bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uint64_t *offset, uint64_t *size);
 
+// Writes what the programmer calls the `size` bytes at an address: a data object, and the member or element of it that
+// has them all, such as `queue.items[2].id`, followed by an offset if there is more to tell. With a size of 0 the
+// address is a pointer, and the name is that of the largest thing that begins there. False if no data object
+// contains the address.
+bool symbols_describe(symbols_t *s, uint64_t address, uint64_t size, char *out, size_t room);
+
 // The address of the data object, or function, with this name. False if there is none.
 bool symbols_find_object(const symbols_t *s, const char *name, uint64_t *address);
 bool symbols_find_function(const symbols_t *s, const char *name, uint64_t *address);

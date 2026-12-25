@@ -4,11 +4,13 @@
 #include "symbols.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "bytes.h"
 #include "demangle.h"
+#include "fields.h"
 #include "inflate.h"
 #include "inlines.h"
 
@@ -86,6 +88,7 @@ struct symbols {
   uint8_t *unpacked[DEBUG_SECTIONS];  // those that were compressed
   dwarf_t *dwarf;      // the entries, made when they are first needed
   inlines_t *inlines;  // made at the first call of symbols_frames
+  fields_t *fields;    // made at the first call of symbols_describe
   bool out_of_memory;
 };
 
@@ -594,6 +597,7 @@ static void free_names(names_t *names) {
 void symbols_close(symbols_t *s) {
   if (!s) return;
   inlines_close(s->inlines);
+  fields_close(s->fields);
   dwarf_close(s->dwarf);
   for (size_t i = 0; i < DEBUG_SECTIONS; i++) free(s->unpacked[i]);
   for (size_t i = 0; i < s->sources.count; i++) free(s->sources.list[i].path);
@@ -733,6 +737,35 @@ bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uin
   *name = found;
   *offset = address - object->start;
   *size = object->end - object->start;
+  return true;
+}
+
+static bool write_name(char *out, size_t room, const char *name, const char *path, uint64_t offset) {
+  int length = offset ? snprintf(out, room, "%s%s+%llu", name, path, (unsigned long long)offset)
+                      : snprintf(out, room, "%s%s", name, path);
+  return length >= 0 && (size_t)length < room;
+}
+
+static bool write_field(char *out, size_t room, const char *name, const field_t *field) {
+  char *pretty = field->variable ? demangle(field->variable) : NULL;
+  if (field->variable) name = pretty ? pretty : field->variable;
+  bool fits = write_name(out, room, name, field->path, field->rest);
+  free(pretty);
+  return fits;
+}
+
+bool symbols_describe(symbols_t *s, uint64_t address, uint64_t size, char *out, size_t room) {
+  static const char cut[] = "...";
+  const char *name;
+  uint64_t offset, length;
+  field_t field;
+  if (!symbols_object(s, address, &name, &offset, &length)) return false;
+  if (!s->fields && entries_of(s)) s->fields = fields_open(s->dwarf);
+  if (s->fields && fields_find(s->fields, &(memory_t){address - offset, length, address, size}, &field) &&
+      write_field(out, room, name, &field))
+    return true;
+  // The beginning of a name must not look like another one.
+  if (!write_name(out, room, name, "", offset) && room > sizeof cut) memcpy(out + room - sizeof cut, cut, sizeof cut);
   return true;
 }
 

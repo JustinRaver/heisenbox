@@ -3,9 +3,13 @@
 enum { TAG_COMPILE_UNIT = 0x11, TAG_PARTIAL_UNIT = 0x3c };
 enum { UT_COMPILE = 1, UT_PARTIAL = 3 };
 enum {
-  AT_NAME = 0x03, AT_STMT_LIST = 0x10, AT_LOW_PC = 0x11, AT_HIGH_PC = 0x12, AT_ABSTRACT_ORIGIN = 0x31,
-  AT_SPECIFICATION = 0x47, AT_RANGES = 0x55, AT_CALL_FILE = 0x58, AT_CALL_LINE = 0x59, AT_LINKAGE_NAME = 0x6e,
-  AT_STR_OFFSETS_BASE = 0x72, AT_ADDR_BASE = 0x73, AT_RNGLISTS_BASE = 0x74, AT_MIPS_LINKAGE_NAME = 0x2007
+  AT_LOCATION = 0x02, AT_NAME = 0x03, AT_BYTE_SIZE = 0x0b, AT_BIT_OFFSET = 0x0c, AT_BIT_SIZE = 0x0d,
+  AT_STMT_LIST = 0x10, AT_LOW_PC = 0x11, AT_HIGH_PC = 0x12, AT_LANGUAGE = 0x13, AT_LOWER_BOUND = 0x22,
+  AT_BIT_STRIDE = 0x2e, AT_UPPER_BOUND = 0x2f, AT_ABSTRACT_ORIGIN = 0x31, AT_ARTIFICIAL = 0x34, AT_COUNT = 0x37,
+  AT_DATA_MEMBER_LOCATION = 0x38, AT_DECLARATION = 0x3c, AT_EXTERNAL = 0x3f, AT_SPECIFICATION = 0x47, AT_TYPE = 0x49,
+  AT_BYTE_STRIDE = 0x51, AT_RANGES = 0x55, AT_CALL_FILE = 0x58, AT_CALL_LINE = 0x59, AT_DATA_BIT_OFFSET = 0x6b,
+  AT_LINKAGE_NAME = 0x6e, AT_STR_OFFSETS_BASE = 0x72, AT_ADDR_BASE = 0x73, AT_RNGLISTS_BASE = 0x74,
+  AT_MIPS_LINKAGE_NAME = 0x2007, AT_GO_KIND = 0x2900
 };
 
 // Zero-sized forms let an entry of one byte stand for any number of attributes. Compilers write a few dozen at most.
@@ -97,9 +101,28 @@ static int slot(uint32_t attribute) {
     case AT_STR_OFFSETS_BASE: return STR_OFFSETS_BASE;
     case AT_ADDR_BASE: return ADDR_BASE;
     case AT_RNGLISTS_BASE: return RNGLISTS_BASE;
+    case AT_LANGUAGE: return LANGUAGE;
+    case AT_TYPE: return TYPE;
+    case AT_LOCATION: return LOCATION;
+    case AT_DATA_MEMBER_LOCATION: return MEMBER_LOCATION;
+    case AT_BYTE_SIZE: return BYTE_SIZE;
+    case AT_BIT_SIZE: return BIT_SIZE;
+    case AT_BIT_OFFSET: return BIT_OFFSET;
+    case AT_DATA_BIT_OFFSET: return DATA_BIT_OFFSET;
+    case AT_COUNT: return COUNT;
+    case AT_LOWER_BOUND: return LOWER_BOUND;
+    case AT_UPPER_BOUND: return UPPER_BOUND;
+    case AT_BYTE_STRIDE:
+    case AT_BIT_STRIDE: return STRIDE;
+    case AT_DECLARATION: return DECLARATION;
+    case AT_EXTERNAL: return EXTERNAL;
+    case AT_ARTIFICIAL: return ARTIFICIAL;
+    case AT_GO_KIND: return GO_KIND;
     default: return VALUES;
   }
 }
+
+static value_t block(uint32_t form, bytes_t b) { return (value_t){.form = form, .size = b.size, .block = b.data}; }
 
 // An unknown form sets `bad`, because nothing after it can be found.
 static value_t read_value(cursor_t *c, const dwarf_unit_t *unit, uint32_t form, uint64_t constant) {
@@ -126,11 +149,11 @@ static value_t read_value(cursor_t *c, const dwarf_unit_t *unit, uint32_t form, 
     // Version 2 gave references into other units the size of an address.
     case FORM_REF_ADDR: v.number = fixed(c, unit->version == 2 ? unit->address_size : unit->offset_size); break;
     case FORM_STRING: v.string = text(c); break;
-    case FORM_BLOCK1: take(c, u8(c)); break;
-    case FORM_BLOCK2: take(c, u16(c)); break;
-    case FORM_BLOCK4: take(c, u32(c)); break;
-    case FORM_BLOCK: case FORM_EXPRLOC: take(c, uleb(c)); break;
-    case FORM_FLAG_PRESENT: break;
+    case FORM_BLOCK1: return block(form, take(c, u8(c)));
+    case FORM_BLOCK2: return block(form, take(c, u16(c)));
+    case FORM_BLOCK4: return block(form, take(c, u32(c)));
+    case FORM_BLOCK: case FORM_EXPRLOC: return block(form, take(c, uleb(c)));
+    case FORM_FLAG_PRESENT: v.number = 1; break;
     case FORM_IMPLICIT_CONST: v.number = constant; break;
     default: c->bad = true;
   }
@@ -190,6 +213,8 @@ bool dwarf_constant(value_t v, uint64_t *out) {
     default: return false;
   }
 }
+
+bool dwarf_flag(value_t v) { return (v.form == FORM_FLAG || v.form == FORM_FLAG_PRESENT) && v.number; }
 
 const char *dwarf_string(const dwarf_t *d, const dwarf_unit_t *unit, value_t v) {
   switch (v.form) {
@@ -296,6 +321,7 @@ static void read_root(dwarf_t *d, size_t index) {
   unit->str_offsets_base = base_of(die.values[STR_OFFSETS_BASE]);
   unit->addr_base = base_of(die.values[ADDR_BASE]);
   unit->rnglists_base = base_of(die.values[RNGLISTS_BASE]);
+  if (!dwarf_constant(die.values[LANGUAGE], &unit->language)) unit->language = 0;
   if (!dwarf_constant(die.values[STMT_LIST], &unit->stmt_list)) unit->stmt_list = NO_LINE_PROGRAM;
   if (!dwarf_address(d, unit, die.values[LOW_PC], &unit->low_pc)) unit->low_pc = 0;
 }
@@ -308,6 +334,13 @@ const dwarf_unit_t *dwarf_unit_at(const dwarf_t *d, uint64_t offset) {
     else high = middle;
   }
   return low && offset < d->units.list[low - 1].end ? &d->units.list[low - 1] : NULL;
+}
+
+bool dwarf_read_at(dwarf_t *d, uint64_t offset, const dwarf_unit_t **unit, cursor_t *c, die_t *die) {
+  *unit = dwarf_unit_at(d, offset);
+  if (!*unit) return false;
+  *c = dwarf_entries(d, *unit, offset);
+  return dwarf_read(d, *unit, c, die) && die->tag;
 }
 
 static void index_units(dwarf_t *d) {

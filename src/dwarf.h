@@ -33,6 +33,7 @@ typedef struct {
   uint64_t abbrev_offset;
   uint16_t version;
   uint8_t address_size, offset_size;
+  uint64_t language;  // 0 if unknown
   size_t table;
   bool compile;
   uint64_t low_pc, stmt_list, str_offsets_base, addr_base, rnglists_base;
@@ -54,12 +55,18 @@ typedef struct {
 
 typedef struct {
   uint32_t form;  // 0 if the entry does not have the attribute
-  uint64_t number;
-  const char *string;  // only for DW_FORM_string
+  union {
+    uint64_t number;
+    const char *string;  // of DW_FORM_string
+    size_t size;         // of a block
+  };
+  const uint8_t *block;  // null for what is no block
 } value_t;
 
 enum { NAME, LINKAGE_NAME, LOW_PC, HIGH_PC, RANGES, STMT_LIST, CALL_FILE, CALL_LINE, ORIGIN, SPECIFICATION,
-       STR_OFFSETS_BASE, ADDR_BASE, RNGLISTS_BASE, VALUES };
+       STR_OFFSETS_BASE, ADDR_BASE, RNGLISTS_BASE, LANGUAGE, TYPE, LOCATION, MEMBER_LOCATION, BYTE_SIZE, BIT_SIZE,
+       BIT_OFFSET, DATA_BIT_OFFSET, COUNT, LOWER_BOUND, UPPER_BOUND, STRIDE, DECLARATION, EXTERNAL, ARTIFICIAL,
+       GO_KIND, VALUES };
 
 typedef struct {
   uint64_t tag;  // 0 for the entry that ends a list of children
@@ -80,10 +87,14 @@ cursor_t dwarf_entries(const dwarf_t *d, const dwarf_unit_t *unit, uint64_t from
 // False if this entry and what follows it cannot be read.
 bool dwarf_read(dwarf_t *d, const dwarf_unit_t *unit, cursor_t *c, die_t *die);
 
+// Reads the entry at an offset in .debug_info and leaves `c` behind it. False if there is none that can be read.
+bool dwarf_read_at(dwarf_t *d, uint64_t offset, const dwarf_unit_t **unit, cursor_t *c, die_t *die);
+
 // What the values mean. False, null or NOWHERE if a value is not of that kind.
 bool dwarf_address(const dwarf_t *d, const dwarf_unit_t *unit, value_t v, uint64_t *out);
 bool dwarf_indexed_address(const dwarf_t *d, const dwarf_unit_t *unit, uint64_t index, uint64_t *out);
 bool dwarf_constant(value_t v, uint64_t *out);
+bool dwarf_flag(value_t v);
 const char *dwarf_string(const dwarf_t *d, const dwarf_unit_t *unit, value_t v);
 
 // The offset in .debug_info of the entry that is referred to.
