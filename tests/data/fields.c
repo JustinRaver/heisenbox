@@ -1,6 +1,6 @@
 // Built in this directory:
 // riscv64-linux-gnu-gcc -O1 -gdwarf-4 -nostdlib -static fields.c -o fields4.elf
-// uvx --from ziglang python-zig cc -target riscv64-linux-musl -O1 -g -nostdlib -static fields.c -o fields5.elf
+// uvx --from ziglang python-zig cc -target riscv64-linux-musl -O1 -g -nostdlib -static -ffile-prefix-map="$PWD=." fields.c -o fields5.elf
 typedef struct {
   short x, y;
 } point_t;
