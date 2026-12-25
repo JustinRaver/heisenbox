@@ -80,6 +80,23 @@ static const mapping_t *find_mapping(const names_t *n, uint32_t thread, uint64_t
   return NULL;
 }
 
+// Libraries can have debug information, too. Theirs has paths of the computer where they were
+// built, or of the place where a compiler keeps its libraries.
+static bool library_source(const char *file) {
+  static const char *const beginnings[] = {"library/std/", "library/core/", "library/alloc/", "c/malloc.zig"};
+  static const char *const folders[] = {
+      "/libc/musl/", "/lib/std/", "/lib/c/", "/compiler_rt", "/libcxx", "/libunwind/",       // zig cc
+      "/include/c++/", "/usr/include/", "/usr/lib/", "/usr/src/", "/nptl/", "/sysdeps/",
+      "/rustc/", "/rustlib/", "/.cargo/registry/",
+      "/usr/local/go/", "/libexec/src/", "/go/pkg/mod/"};
+  if (!file) return false;
+  for (size_t i = 0; i < sizeof beginnings / sizeof *beginnings; i++)
+    if (!strncmp(file, beginnings[i], strlen(beginnings[i]))) return true;
+  for (size_t i = 0; i < sizeof folders / sizeof *folders; i++)
+    if (strstr(file, folders[i])) return true;
+  return false;
+}
+
 // The functions at an address, the innermost inlined one first. There is always at least one.
 static uint32_t name_functions(const names_t *n, uint32_t thread, uint64_t pc, frame_t *out, uint32_t most) {
   const mapping_t *a = find_mapping(n, thread, pc);
@@ -95,7 +112,7 @@ static uint32_t name_functions(const names_t *n, uint32_t thread, uint64_t pc, f
   if (!count) count = 1;
   for (uint32_t i = 0; i < count; i++)
     out[i] = (frame_t){.function = copy_text(place[i].function), .file = copy_text(place[i].file), .line = place[i].line,
-                       .object = copy_text(file->path), .offset = offset};
+                       .object = copy_text(file->path), .offset = offset, .library = library_source(place[i].file)};
   return count;
 }
 
@@ -105,11 +122,23 @@ frame_t name_code(const names_t *n, uint32_t thread, uint64_t pc) {
   return f;
 }
 
-bool has_source(const names_t *n, uint32_t thread, uint64_t pc) {
+bool own_code(const names_t *n, uint32_t thread, uint64_t pc) {
   frame_t f = name_code(n, thread, pc);
-  bool known = f.file != NULL;
+  bool own = f.file && !f.library;
   free_frame(&f);
-  return known;
+  return own;
+}
+
+// The user's own code if there is any, or else the best that is known.
+static uint32_t find_own(const trace_t *s) {
+  uint32_t with_file = s->count, with_name = s->count;
+  for (uint32_t i = s->count; i-- > 0;) {
+    if (s->frame[i].file) with_file = i;
+    if (s->frame[i].function) with_name = i;
+  }
+  for (uint32_t i = 0; i < s->count; i++)
+    if (s->frame[i].file && !s->frame[i].library) return i;
+  return with_file < s->count ? with_file : with_name < s->count ? with_name : s->count - 1;
 }
 
 trace_t name_stack(const names_t *n, uint32_t thread, uint64_t pc, const uint64_t *back, uint32_t depth) {
@@ -118,9 +147,7 @@ trace_t name_stack(const names_t *n, uint32_t thread, uint64_t pc, const uint64_
   // A return address points behind the call. One byte before it is still the call.
   for (uint32_t i = 0; i < depth && s.count < MAX_FRAMES; i++)
     s.count += name_functions(n, thread, back[i] - 1, &s.frame[s.count], MAX_FRAMES - s.count);
-  while (s.own < s.count && !s.frame[s.own].file) s.own++;
-  if (s.own == s.count)
-    for (s.own = 0; s.own < s.count - 1 && !s.frame[s.own].function;) s.own++;
+  s.own = find_own(&s);
   return s;
 }
 

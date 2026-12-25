@@ -14,12 +14,13 @@ typedef struct {
   int line;
   char *object;            // the program or library, as the guest sees it
   uint64_t offset;         // in that file
+  bool library;            // the source belongs to a language or its library
 } frame_t;
 
 typedef struct {
   frame_t frame[MAX_FRAMES];  // innermost first
   uint32_t count;
-  uint32_t own;            // the first one with source lines: most likely the user's own code
+  uint32_t own;            // the first one that is most likely the user's own code
 } trace_t;
 
 typedef struct {
@@ -54,7 +55,9 @@ void names_free(names_t *n);
 
 char *copy_text(const char *text);
 frame_t name_code(const names_t *n, uint32_t thread, uint64_t pc);
-bool has_source(const names_t *n, uint32_t thread, uint64_t pc);
+
+// Whether this is code of the user, as far as debug information tells.
+bool own_code(const names_t *n, uint32_t thread, uint64_t pc);
 trace_t name_stack(const names_t *n, uint32_t thread, uint64_t pc, const uint64_t *back, uint32_t depth);
 void free_frame(frame_t *f);
 void free_trace(trace_t *t);

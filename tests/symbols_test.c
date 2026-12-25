@@ -439,6 +439,8 @@ static const symbol_t plain_symbols[] = {
     {"global_alias", 0x1100, 0, GLOBAL_FUNC, 1},
     {"resolver", 0x1200, 0, GLOBAL_IFUNC, 1},
     {"after_resolver", 0x1240, 8, WEAK_FUNC, 1},
+    {"c.malloc.malloc", 0x1a00, 16, LOCAL_FUNC, 1},  // this is how zig names its malloc
+    {"malloc", 0x1a00, 16, LOCAL_FUNC, 1},
     {"last", 0x1f00, 0, LOCAL_FUNC, 1},
     {"undefined", 0x1800, 16, GLOBAL_FUNC, 0},
     {"outside", 0x1000, 0x100, GLOBAL_OBJECT, 1},
@@ -476,6 +478,7 @@ static void test_made_programs(writer_t *elf) {
   check_place(s, 0x1103, "global_alias", 3, "sub/one.h", 10);
   check_place(s, 0x1104, "global_alias", 4, "/abs/two.h", 10);
   check_place(s, 0x1120, NULL, 0, "/abs/two.h", 10);
+  check_place(s, 0x1a04, "malloc", 4, NULL, 0);
   check_place(s, 0x112c, NULL, 0, "/root/three.h", 10);
   check_place(s, 0x112f, NULL, 0, NULL, 0);
   check_place(s, 0x1132, NULL, 0, NULL, 0);
@@ -851,6 +854,35 @@ static const struct {
     {"_Z1aIL", NULL},
     {"_Z1aIPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPiEvv", NULL},
     {"_Z1aIJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJiEvv", NULL},
+    {"_RNvC8withdraw4main", "withdraw::main"},
+    {"_RNvC8withdraw4main.llvm.1234", "withdraw::main"},
+    {"_RNCNCNvCsdXmGhQgai4c_8withdraw4main00B5_", "withdraw::main::{closure}::{closure}"},
+    {"_RNSC1a6vtable", "a::{shim:vtable}"},
+    {"_RINvNtCsa3cMq7ZNDvQ_3std2rt15handle_rt_paniciEB4_", "std::rt::handle_rt_panic<...>"},
+    {"_RNvMNtCseq9rG7H8hae_4core3stre9from_utf8", "<str>::from_utf8"},
+    {"_RNvXs1g_NtCseq9rG7H8hae_4core3fmtReNtB6_5Debug3fmtB8_", "<&str as core::fmt::Debug>::fmt"},
+    {"_RNvXs1h_NtCseq9rG7H8hae_4core3fmtQShNtB6_5Debug3fmtCsiBxpaKtRvtz_14rustc_demangle",
+     "<&mut [u8] as core::fmt::Debug>::fmt"},
+    {"_RNvXs0_NtCseq9rG7H8hae_4core3anyDNtB5_3AnyNtNtB7_6marker4SendEL_NtNtB7_3fmt5Debug3fmt",
+     "<dyn core::any::Any + core::marker::Send as core::fmt::Debug>::fmt"},
+    {"_RNvYNtC1a3BarNtC4core4Drop4drop", "<a::Bar as core::Drop>::drop"},
+    {"_RNvMC1aTmtE3foo", "<(u32, u16)>::foo"},
+    {"_RNvMC1aAhj8_3foo", "<[u8; ...]>::foo"},
+    {"_RNvMC1aFUKCmEu3foo", "<fn(...)>::foo"},
+    {"_RNvMC1aDG_INtC1b2FnTRL0_eEEp6OutputuEL_3foo", "<dyn b::Fn<...>>::foo"},
+    {"_RNvMC1aPOz3foo", "<*const *mut !>::foo"},
+    {"_RINvC1a3fooKb1_Kc41_E", "a::foo<...>"},
+    {"_RINvC1a3fooKRe61_E", "a::foo<...>"},
+    {"_RNvC1au7gdel_5qa", NULL},
+    {"_R", NULL},
+    {"_RN", NULL},
+    {"_RNvC1a", NULL},
+    {"_RNvB_3foo", NULL},
+    {"_RNvC1a3foo_junk", NULL},
+    {"_RNvC1a99foo", NULL},
+    {"_RIC1a", NULL},
+    {"_RNvMC1aRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"
+     "RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRh3foo", NULL},
 };
 enum { NAMES = sizeof names / sizeof *names };
 

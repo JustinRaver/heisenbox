@@ -13,7 +13,7 @@ typedef struct {
 } call_t;
 
 #define OUTER_CALLS 256
-#define OUTER_DEPTH 6
+#define OUTER_DEPTH 24
 
 typedef struct {
   call_t *calls;

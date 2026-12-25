@@ -97,6 +97,16 @@ def use_after_free(box):
 
 
 @test
+def library_with_debug_information(box):
+    failure = box.search('library')['failure']
+    equal((failure['outcome'], failure['output']), ('exit code 1', 'balance 70\n'))
+    equal([t['name'] for t in failure['threads']], ['main', 'spend', 'spend'])
+    shown = box.call('replay', box.folder / 'library.world').stdout
+    for line in ('library.c:37 spend, in library_get', 'library.c:38 spend, in library_set', 'reads balance = 100', 'writes balance = 50 (was 100)'):
+        assert line in shown, f'{line!r} is missing in\n{shown}'
+
+
+@test
 def lost_wakeup(box):
     failure = box.search('wakeup')['failure']
     equal(failure['outcome'], 'hangs: every thread waits')

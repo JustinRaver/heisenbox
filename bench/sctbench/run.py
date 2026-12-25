@@ -19,7 +19,8 @@ options = parser.parse_args()
 def test(folder, seed):
     arguments = shlex.split((folder / 'args').read_text())
     with tempfile.TemporaryDirectory() as temporary:
-        command = [options.heisenbox, 'test', '--json', '--save', f'{temporary}/world', '--schedules', str(options.schedules), '--seed', str(seed), '--search', options.search]
+        command = [options.heisenbox, 'test', '--json', '--save', f'{temporary}/world', '--schedules', str(options.schedules)]
+        command += ['--seed', str(seed), '--search', options.search]
         command += ['--time', str(options.time)] if options.time else []
         command += ['--workers', str(options.workers)] if options.workers else []
         for extra in sorted(folder.iterdir()):
@@ -54,3 +55,6 @@ with concurrent.futures.ThreadPoolExecutor(options.at_once) as pool:
 print(f'found {sum(any(r.get("found") for r in runs) for runs in results.values())} of {len(results)}')
 if options.json:
     options.json.write_text(json.dumps(results, indent=1))
+errors = sum('error' in r for runs in results.values() for r in runs)
+if errors:
+    sys.exit(f'{errors} runs ended with an error')

@@ -107,15 +107,23 @@ typedef struct {
 
 enum { NEARBY = 400 };     // how many of its own entries to look at on either side
 
+// Memory that the user's own code reads and writes matters more than what a library does with
+// it, and the inside of a lock matters least.
+static int remoteness(const names_t *n, const entry_t *e, bool atomic) {
+  return own_code(n, e->thread, e->access.pc) ? 0 : atomic ? 300 : 200;
+}
+
 // What did others do to memory that the stopped thread used just before or right after? The
-// closest such piece of memory is the one the bug is about. The inside of a lock counts less
-// than what the program itself reads and writes.
+// closest such piece of memory is the one the bug is about.
 static bool find_conflict(const watch_t *w, const names_t *n, pause_t *p) {
+  enum { TOUCHED = 1, WRITTEN = 2, BY_ATOMIC = 4 };
   map_t others = {0};
   int best = 1000000;
   for (uint64_t i = p->from; i < p->to; i++) {
     const entry_t *e = entry_at(w, i);
-    if (e->thread != p->thread) *map_put(&others, (uint64_t)e->granule + 1) |= writes(e) ? 3 : 1;
+    if (e->thread == p->thread) continue;
+    bool atomic = e->access.kind == ACCESS_ATOMIC || e->access.kind == ACCESS_ATOMIC_READ;
+    *map_put(&others, (uint64_t)e->granule + 1) |= TOUCHED | (writes(e) ? WRITTEN : 0) | (atomic ? BY_ATOMIC : 0);
   }
   uint64_t before[NEARBY], after[NEARBY];
   int before_count = 0, after_count = 0;
@@ -129,14 +137,14 @@ static bool find_conflict(const watch_t *w, const names_t *n, pause_t *p) {
     for (int k = 0; k < (side ? before_count : after_count); k++) {
       const entry_t *e = entry_at(w, near[k]);
       uint32_t *seen = map_get(&others, (uint64_t)e->granule + 1);
-      if (!seen || !((*seen & 2) || writes(e))) continue;
+      if (!seen || !((*seen & WRITTEN) || writes(e))) continue;
       uint64_t twin = NONE;  // the same memory on the other side
       const uint64_t *far = side ? after : before;
       int distance = 0;
       for (int j = 0; j < (side ? after_count : before_count) && twin == NONE; j++)
         if (entry_at(w, far[j])->granule == e->granule) twin = far[j], distance = j;
       int score = 4 * k + (twin == NONE ? 60 : distance) + (side ? 40 : 0);
-      if (score >= best || (score += has_source(n, p->thread, e->access.pc) ? 0 : 200) >= best) continue;
+      if (score >= best || (score += remoteness(n, e, *seen & BY_ATOMIC)) >= best) continue;
       best = score;
       p->granule = e->granule;
       p->after = side ? twin : near[k];
@@ -260,7 +268,7 @@ static bool tell_pause(telling_t *t, const change_t *stop, uint64_t end) {
       if (skipped) name_memory(t, e, skipped->memory, sizeof skipped->memory);
     }
   }
-  return has_source(t->n, thread, entry_at(w, p.after != NONE ? p.after : p.before)->access.pc);
+  return own_code(t->n, thread, entry_at(w, p.after != NONE ? p.after : p.before)->access.pc);
 }
 
 // ---- comparing with a run that passes ----
@@ -285,7 +293,7 @@ static bool tell_difference(telling_t *t, const watch_t *passing, const names_t 
     const entry_t *e = entry_at(w, i);
     if (e->thread != culprit || e->access.kind == ACCESS_WRITE) continue;
     uint32_t *at = map_get(&there, entry_key(n->threads, e));
-    if (!at || !has_source(n, e->thread, e->access.pc)) continue;
+    if (!at || !own_code(n, e->thread, e->access.pc)) continue;
     const entry_t *other = entry_at(passing, base + *at - 1);
     if (other->access.old == e->access.old) continue;
     step_t *s = tell_access(t, e);
@@ -327,18 +335,32 @@ static bool is_departure(const departures_t *d, const change_t *c) {
   return d->count && c->choice.to != c->choice.dull;
 }
 
-// A thread is called by the outermost function whose source is known: the one it was started
-// with. Returns false if it never came that far.
-static bool name_actor(actor_t *a, const names_t *n, uint32_t thread, const tracked_t *t) {
+// A thread is called by the outermost function of the user's code: the one it was started with.
+// Returns false if it never came that far.
+static bool name_actor(actor_t *a, const names_t *n, uint32_t thread, const watch_t *w) {
+  const tracked_t *t = &w->threads[thread];
   uint32_t depth = UINT32_MAX;
   for (uint32_t i = 0; i < t->outer_count; i++) {
     if (t->outer[i].depth >= depth) continue;
     frame_t f = name_code(n, thread, t->outer[i].target);
-    if (f.function && f.file) {
+    if (f.function && f.file && !f.library) {
       snprintf(a->name, sizeof a->name, "%s", f.function);
       depth = t->outer[i].depth;
     }
     free_frame(&f);
+  }
+  // It may have been inlined into the library function that starts threads. Then only the
+  // stacks inside of it show the name.
+  for (uint64_t i = first_entry(w); depth == UINT32_MAX && i < w->entry_count; i++) {
+    const entry_t *e = entry_at(w, i);
+    if (e->thread != thread) continue;
+    trace_t s = name_stack(n, thread, e->access.pc, e->back, e->depth);
+    for (uint32_t k = 0; k < s.count; k++) {
+      if (!s.frame[k].file || s.frame[k].library || !s.frame[k].function) continue;
+      snprintf(a->name, sizeof a->name, "%s", s.frame[k].function);
+      depth = 0;
+    }
+    free_trace(&s);
   }
   return depth != UINT32_MAX;
 }
@@ -379,9 +401,9 @@ static void introduce(story_t *story, machine_t *m, const names_t *n, const watc
     a->stack = name_stack(n, i, pc, back, depth);
     if (i == n->older) {
       snprintf(a->name, sizeof a->name, "main");
-    } else if (!name_actor(a, n, i, &w->threads[i])) {
+    } else if (!name_actor(a, n, i, w)) {
       uint32_t there = index_of(passing_names, t->name);
-      if (there == NOBODY || !name_actor(a, passing_names, there, &passing->threads[there]))
+      if (there == NOBODY || !name_actor(a, passing_names, there, passing))
         snprintf(a->name, sizeof a->name, "%s", w->threads[i].comm);
       if (!a->name[0]) cpu_read_physical(&m->cpu, t->comm, a->name, 16);  // it never ran
     }

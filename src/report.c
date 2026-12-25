@@ -220,11 +220,12 @@ static void print_pieces(const story_t *s, FILE *out) {
 
 static void print_stack(const trace_t *t, uint32_t from, FILE *out, const char *indent) {
   uint32_t most = t->count;
-  while (most > t->own + 1 && !t->frame[most - 1].file) most--;  // the C library's way to main() helps nobody
+  // How a library came to main() or to the function of a thread helps nobody.
+  while (most > t->own + 1 && (!t->frame[most - 1].file || t->frame[most - 1].library)) most--;
   for (uint32_t i = from; i < most; i++) {
     const frame_t *f = &t->frame[i];
     fprintf(out, "%s%s", indent, f->function ? f->function : "?");
-    if (f->file) fprintf(out, "  %s:%d", f->file, f->line);
+    if (f->file) fprintf(out, "  %s:%d", f->library ? base_name(f->file) : f->file, f->line);
     else fprintf(out, "  %s+0x%llx", base_name(f->object), (unsigned long long)f->offset);
     fprintf(out, "\n");
   }

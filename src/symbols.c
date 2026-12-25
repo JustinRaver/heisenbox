@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "bytes.h"
+#include "demangle.h"
 #include "inlines.h"
 
 enum { ELF_HEADER = 64, SEGMENT_HEADER = 56, SECTION_HEADER = 64, SYMBOL_ENTRY = 24 };
@@ -26,8 +27,6 @@ enum {
 
 #define NO_FILE SIZE_MAX
 #define LONGEST_PATH 4096
-#define LONGEST_MANGLED 4096
-#define DEEPEST_TYPE 32
 
 typedef struct {
   name_t *list;
@@ -163,6 +162,9 @@ typedef struct {
   size_t count, cap;
 } candidates_t;
 
+// Compilers put dots into names that they make themselves, such as "c.malloc.malloc" for malloc.
+static bool dotted(const char *name) { return strchr(name, '.') != NULL; }
+
 // Sorts by place; among the names of one place the one to show comes first.
 static int by_place(const void *a, const void *b) {
   const candidate_t *x = a, *y = b;
@@ -170,6 +172,7 @@ static int by_place(const void *a, const void *b) {
   if (x->address != y->address) return x->address < y->address ? -1 : 1;
   if (x->local != y->local) return x->local - y->local;
   if (!x->size != !y->size) return !x->size - !y->size;
+  if (dotted(x->name) != dotted(y->name)) return dotted(x->name) - dotted(y->name);
   return (x->order > y->order) - (x->order < y->order);
 }
 
@@ -515,273 +518,10 @@ static void read_sections(symbols_t *s, uint64_t names_index) {
   spans_index(&s->lines);
 }
 
-// ---- demangling ----
-
-typedef struct {
-  const char *at, *end;
-  char out[2 * LONGEST_MANGLED];
-  size_t length;
-  int depth;
-  bool rust;
-} demangler_t;
-
-static char peek(const demangler_t *d) { return d->at < d->end ? *d->at : 0; }
-
-static bool eat(demangler_t *d, char c) {
-  if (peek(d) != c) return false;
-  d->at++;
-  return true;
-}
-
-static bool digit(char c) { return c >= '0' && c <= '9'; }
-
-static bool one_of(char c, const char *set) { return c && strchr(set, c); }
-
-static bool emit(demangler_t *d, const char *piece, size_t length) {
-  if (length >= sizeof d->out - d->length) return false;
-  memcpy(d->out + d->length, piece, length);
-  d->length += length;
-  d->out[d->length] = 0;
-  return true;
-}
-
-static bool source_name(demangler_t *d, const char **name, size_t *length) {
-  size_t n = 0;
-  if (!digit(peek(d))) return false;
-  while (digit(peek(d))) {
-    n = n * 10 + (size_t)(*d->at++ - '0');
-    if (n > (size_t)(d->end - d->at)) return false;
-  }
-  if (!n) return false;
-  *name = d->at;
-  *length = n;
-  d->at += n;
-  return true;
-}
-
-// A name as written in the source: compilers give the nameless namespace a name of their own.
-static bool emit_name(demangler_t *d, const char *name, size_t length) {
-  if (length > 10 && !memcmp(name, "_GLOBAL__N", 10)) return emit(d, "(anonymous namespace)", 21);
-  return emit(d, name, length);
-}
-
-static bool skip_source_name(demangler_t *d) {
-  const char *name;
-  size_t length;
-  return source_name(d, &name, &length);
-}
-
-static bool skip_abi_tags(demangler_t *d) {
-  while (eat(d, 'B'))
-    if (!skip_source_name(d)) return false;
-  return true;
-}
-
-static bool skip_type(demangler_t *d);
-static bool nested_name(demangler_t *d, bool write);
-
-static bool skip_template_argument(demangler_t *d) {
-  if (peek(d) == 'X') return false;  // expressions are not understood
-  if (eat(d, 'L')) {
-    if (peek(d) == '_' || !skip_type(d)) return false;
-    while (peek(d) && peek(d) != 'E') d->at++;
-    return eat(d, 'E');
-  }
-  if (eat(d, 'J')) {
-    if (++d->depth > DEEPEST_TYPE) return false;
-    while (!eat(d, 'E'))
-      if (!skip_template_argument(d)) return false;
-    d->depth--;
-    return true;
-  }
-  return skip_type(d);
-}
-
-static bool skip_template_arguments(demangler_t *d) {
-  if (!eat(d, 'I') || ++d->depth > DEEPEST_TYPE) return false;
-  while (!eat(d, 'E'))
-    if (!skip_template_argument(d)) return false;
-  d->depth--;
-  return true;
-}
-
-static bool skip_optional_arguments(demangler_t *d) { return peek(d) != 'I' || skip_template_arguments(d); }
-
-// S_, S<number>_, or one of the abbreviations for names of the standard library.
-static bool skip_substitution(demangler_t *d) {
-  if (!eat(d, 'S')) return false;
-  if (eat(d, 't')) return !digit(peek(d)) || (skip_source_name(d) && skip_abi_tags(d));
-  if (one_of(peek(d), "absiod")) {
-    d->at++;
-    return true;
-  }
-  while (digit(peek(d)) || (peek(d) >= 'A' && peek(d) <= 'Z')) d->at++;
-  return eat(d, '_');
-}
-
-static bool skip_template_parameter(demangler_t *d) {
-  if (!eat(d, 'T')) return false;
-  while (digit(peek(d))) d->at++;
-  return eat(d, '_');
-}
-
-static bool skip_function_type(demangler_t *d) {
-  eat(d, 'Y');
-  while (!eat(d, 'E')) {
-    if ((peek(d) == 'R' || peek(d) == 'O') && d->end - d->at > 1 && d->at[1] == 'E') d->at++;
-    else if (!skip_type(d)) return false;
-  }
-  return true;
-}
-
-static bool skip_extended_type(demangler_t *d) {
-  if (eat(d, 'p') || eat(d, 'o')) return skip_type(d);  // pack expansion, noexcept function
-  if (!one_of(peek(d), "adefhisucn")) return false;
-  d->at++;
-  return true;
-}
-
-static bool skip_type_here(demangler_t *d) {
-  char c = peek(d);
-  if (digit(c)) return skip_source_name(d) && skip_abi_tags(d) && skip_optional_arguments(d);
-  if (c == 'S') return skip_substitution(d) && skip_optional_arguments(d);
-  if (c == 'T') return skip_template_parameter(d) && skip_optional_arguments(d);
-  if (c == 'N') return nested_name(d, false);
-  if (!c) return false;
-  d->at++;
-  if (one_of(c, "vwbcahstijlmxynofdegz")) return true;
-  if (one_of(c, "rVKPROCG")) return skip_type(d);
-  if (c == 'D') return skip_extended_type(d);
-  if (c == 'F') return skip_function_type(d);
-  if (c == 'M') return skip_type(d) && skip_type(d);
-  if (c == 'u') return skip_source_name(d) && skip_optional_arguments(d);
-  if (c != 'A') return false;
-  while (digit(peek(d))) d->at++;
-  return eat(d, '_') && skip_type(d);
-}
-
-static bool skip_type(demangler_t *d) {
-  if (++d->depth > DEEPEST_TYPE) return false;
-  bool understood = skip_type_here(d);
-  d->depth--;
-  return understood;
-}
-
-static bool rust_hash(const char *name, size_t length) {
-  if (length != 17 || name[0] != 'h') return false;
-  for (size_t i = 1; i < length; i++)
-    if (!one_of(name[i], "0123456789abcdef")) return false;
-  return true;
-}
-
-// N [qualifiers] component... E. Nested names inside template arguments are only skipped.
-static bool nested_name(demangler_t *d, bool write) {
-  if (!eat(d, 'N')) return false;
-  while (one_of(peek(d), "rVK")) d->at++;
-  if (!eat(d, 'R')) eat(d, 'O');
-  const char *last = NULL;
-  size_t last_length = 0, components = 0;
-  bool finished = false;  // after a constructor or destructor
-  while (!eat(d, 'E')) {
-    char c = peek(d);
-    if (c == 'I') {
-      if (!components || !skip_template_arguments(d) || (write && !emit(d, "<...>", 5))) return false;
-      continue;
-    }
-    if (c == 'B') {
-      if (!skip_abi_tags(d)) return false;
-      continue;
-    }
-    if (finished) return false;
-    eat(d, 'L');
-    c = peek(d);
-    if (write && components && !emit(d, "::", 2)) return false;
-    if (digit(c)) {
-      if (!source_name(d, &last, &last_length)) return false;
-      if (write && components && peek(d) == 'E' && rust_hash(last, last_length)) {
-        d->rust = true;
-        d->out[d->length -= 2] = 0;
-      } else if (write && !emit_name(d, last, last_length)) {
-        return false;
-      }
-    } else if (c == 'C' || c == 'D') {
-      d->at++;
-      if (!write || !last || !one_of(peek(d), c == 'C' ? "123" : "012")) return false;
-      d->at++;
-      if ((c == 'D' && !emit(d, "~", 1)) || !emit(d, last, last_length)) return false;
-      finished = true;
-    } else if (!components && c == 'S' && d->end - d->at > 1 && d->at[1] == 't') {
-      d->at += 2;
-      if (write && !emit(d, "std", 3)) return false;
-    } else if (!components && !write && (c == 'S' || c == 'T')) {
-      if (!(c == 'S' ? skip_substitution(d) : skip_template_parameter(d))) return false;
-    } else {
-      return false;
-    }
-    components++;
-  }
-  return components > 0;
-}
-
-// The legacy scheme of Rust writes the characters that C++ names cannot have as $..$ and "::" as "..".
-static bool unescape_rust(char *name) {
-  static const struct {
-    const char *code;
-    char means;
-  } escapes[] = {{"$SP$", '@'}, {"$BP$", '*'}, {"$RF$", '&'}, {"$LT$", '<'},   {"$GT$", '>'},
-                 {"$LP$", '('}, {"$RP$", ')'}, {"$C$", ','},  {"$u20$", ' '},  {"$u22$", '"'},
-                 {"$u27$", '\''}, {"$u2b$", '+'}, {"$u3b$", ';'}, {"$u3d$", '='}, {"$u5b$", '['},
-                 {"$u5d$", ']'}, {"$u7b$", '{'}, {"$u7d$", '}'}, {"$u7e$", '~'}};
-  char *to = name;
-  for (const char *from = name; *from;) {
-    bool starts_component = from == name || (from - name >= 2 && from[-1] == ':' && from[-2] == ':');
-    if (starts_component && from[0] == '_' && from[1] == '$') from++;
-    if (from[0] == '.' && from[1] == '.') {
-      *to++ = ':', *to++ = ':', from += 2;
-    } else if (*from == '$') {
-      size_t i = 0, count = sizeof escapes / sizeof *escapes;
-      while (i < count && strncmp(from, escapes[i].code, strlen(escapes[i].code))) i++;
-      if (i == count) return false;
-      *to++ = escapes[i].means;
-      from += strlen(escapes[i].code);
-    } else {
-      *to++ = *from++;
-    }
-  }
-  *to = 0;
-  return true;
-}
-
-static bool unqualified_name(demangler_t *d) {
-  if (d->end - d->at > 1 && d->at[0] == 'S' && d->at[1] == 't') {
-    d->at += 2;
-    if (!emit(d, "std::", 5)) return false;
-  }
-  eat(d, 'L');
-  const char *name;
-  size_t length;
-  if (!source_name(d, &name, &length) || !emit_name(d, name, length) || !skip_abi_tags(d)) return false;
-  return peek(d) != 'I' || (skip_template_arguments(d) && emit(d, "<...>", 5));
-}
-
-// Writes the demangled name into d->out. False if the name is not fully understood.
-static bool demangle(demangler_t *d, const char *name) {
-  size_t length = strnlen(name, LONGEST_MANGLED + 1);
-  if (length > LONGEST_MANGLED || length < 3 || name[0] != '_' || name[1] != 'Z') return false;
-  d->at = name + 2;
-  d->end = name + length;
-  d->length = 0;
-  d->depth = 0;
-  d->rust = false;
-  if (!(peek(d) == 'N' ? nested_name(d, true) : unqualified_name(d))) return false;
-  return !d->rust || unescape_rust(d->out);
-}
+// ---- names ----
 
 static const char *pretty_name(name_t *name) {
-  if (!name->pretty && name->raw) {
-    demangler_t d;
-    name->pretty = demangle(&d, name->raw) ? strdup(d.out) : (char *)name->raw;
-  }
+  if (!name->pretty && name->raw && !(name->pretty = demangle(name->raw))) name->pretty = (char *)name->raw;
   return name->pretty;
 }
 
