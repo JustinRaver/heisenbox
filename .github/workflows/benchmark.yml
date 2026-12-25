@@ -5,6 +5,11 @@ on:
       seeds:
         description: The seeds to try, as a JSON list. The search was tuned with 1 to 20.
         default: '[101, 102, 103, 104, 105]'
+      parts:
+        description: What to measure
+        type: choice
+        options: [everything, real software]
+        default: everything
 permissions:
   contents: read
 
@@ -18,8 +23,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: |
           docker build -q -t heisenbox-toolchain guest
-          JOBS=4 bench/sctbench/build.sh programs/sctbench
           bench/sqlite/build.sh programs/sqlite
+          [ "${{ inputs.parts }}" != everything ] || JOBS=4 bench/sctbench/build.sh programs/sctbench
           tar -cf programs.tar programs
       - uses: actions/upload-artifact@v7
         with:
@@ -28,6 +33,7 @@ jobs:
 
   sctbench:
     name: ${{ matrix.search }}, seed ${{ matrix.seed }}
+    if: inputs.parts == 'everything'
     needs: [ci, programs]
     strategy:
       fail-fast: false
@@ -58,7 +64,7 @@ jobs:
 
   table:
     needs: [sctbench, software]
-    if: always() && needs.sctbench.result != 'skipped' && needs.software.result != 'skipped'
+    if: always() && needs.software.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -73,7 +79,7 @@ jobs:
           merge-multiple: true
           path: software
       - run: |
-          python3 bench/sctbench/table.py results/*.json --save results.json | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "${{ inputs.parts }}" != everything ] || python3 bench/sctbench/table.py results/*.json --save results.json | tee -a "$GITHUB_STEP_SUMMARY"
           python3 bench/software.py --table software/*.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
@@ -123,6 +129,7 @@ jobs:
 
   alone:
     name: the examples without heisenbox
+    if: inputs.parts == 'everything'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
