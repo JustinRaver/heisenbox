@@ -65,4 +65,7 @@ void free_trace(trace_t *t);
 // The variable of a program that contains this address. False if there is none.
 bool name_variable(const names_t *n, uint32_t thread, uint64_t va, char *out, size_t size);
 
+// Where the variable with this name is in the memory of the thread. False if there is none.
+bool name_object(const names_t *n, uint32_t thread, const char *name, uint64_t *va);
+
 #endif

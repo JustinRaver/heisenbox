@@ -19,6 +19,7 @@ typedef struct {
   call_t *calls;
   uint32_t count, cap;
   uint64_t pc;             // where it was seen last
+  uint64_t space;          // the page table of its program then
   bool in_system;
   char comm[17];
   struct {
@@ -63,7 +64,17 @@ typedef struct {
   uint8_t depth;
 } system_t;
 
-typedef struct {
+typedef struct watch watch_t;
+
+// Positions among everything that is written down at which the caller wants to see the machine.
+typedef struct moments moments_t;
+struct moments {
+  const uint64_t *orders;  // in rising order, repeats allowed
+  uint32_t count, next;
+  void (*reached)(moments_t *at, const watch_t *w, machine_t *m, uint32_t index);
+};
+
+struct watch {
   observer_t observer;
   shared_t shared;
   bool second;
@@ -80,12 +91,16 @@ typedef struct {
   map_t executed;          // how often, by thread and instruction
   system_t *systems;       // a ring, too
   uint64_t system_count;
-} watch_t;
+  moments_t *moments;      // null if nobody wants to look
+};
 
 #define MOST_ENTRIES (1u << 17)
 #define MOST_SYSTEMS (1u << 14)
 
 outcome_t watch(box_t *b, const departures_t *d, watch_t *w);
+
+// Runs the schedule of an earlier watch once more, writing down the same, and stops by at these moments.
+void watch_again(box_t *b, const departures_t *d, watch_t *w, moments_t *moments);
 void watch_free(watch_t *w);
 
 // The innermost calls of a thread at the end of the run. Returns how many it has written.

@@ -59,6 +59,10 @@ static void place_text(const trace_t *t, char *out, size_t size) {
   if (called && at < size) snprintf(out + at, size - at, ", in %s", called);
 }
 
+static void script_text(const script_t *s, char *out, size_t size) {
+  snprintf(out, size, "%s:%d %s", base_name(s->file), s->line, s->function);
+}
+
 static void value_text(uint64_t v, uint8_t size, char *out, size_t room) {
   int64_t s = size == 8 ? (int64_t)v : size == 4 ? (int32_t)v : size == 2 ? (int16_t)v : (int8_t)v;
   if (s >= -9999999 && s <= 99999999) snprintf(out, room, "%lld", (long long)s);
@@ -141,7 +145,8 @@ static void put(layout_t *l, const story_t *s, uint32_t thread, const char *styl
 
 static void put_place(layout_t *l, const story_t *s, const step_t *step) {
   char place[256], line[300];
-  place_text(&step->stack, place, sizeof place);
+  if (step->script.function) script_text(&step->script, place, sizeof place);
+  else place_text(&step->stack, place, sizeof place);
   snprintf(line, sizeof line, "    %s", place);
   put(l, s, step->thread, dim(l->color), line);
 }
@@ -257,6 +262,13 @@ static void print_end(const story_t *s, FILE *out, bool color) {
       uint32_t i = actor_number(s, number);
       if (i == NOBODY || !s->actors[i].alive) continue;
       const trace_t *stack = &s->actors[i].stack;
+      const script_t *script = &s->actors[i].script;
+      if (script->function) {
+        char place[256];
+        script_text(script, place, sizeof place);
+        fprintf(out, "  %s %s at\n    %s\n", actor_text(s, i, name, sizeof name), s->actors[i].in_system ? "waits" : "runs", place);
+        continue;
+      }
       const char *called = library_function(stack);
       fprintf(out, "  %s %s %s\n", actor_text(s, i, name, sizeof name), s->actors[i].in_system ? "waits in" : "runs in",
               called ? called : "its own code");
@@ -316,6 +328,19 @@ static void json_stack(FILE *out, const trace_t *t) {
   fprintf(out, "]");
 }
 
+static void json_script(FILE *out, const script_t *s) {
+  fprintf(out, ",\"script\":");
+  if (!s->function) {
+    fprintf(out, "null");
+    return;
+  }
+  fprintf(out, "{\"file\":");
+  json_string(out, s->file);
+  fprintf(out, ",\"line\":%d,\"function\":", s->line);
+  json_string(out, s->function);
+  fprintf(out, "}");
+}
+
 void story_print_json(const story_t *s, FILE *out) {
   static const char *const kinds[] = {"access", "system-call", "stop", "continue", "skipped"};
   static const char *const whys[] = {"forced", "passed-over", "woke-another", "yield", "tick"};
@@ -334,6 +359,7 @@ void story_print_json(const story_t *s, FILE *out) {
     fprintf(out, ",\"process\":%d,\"alive\":%s,\"waits\":%s,\"ends_the_program\":%s,\"stack\":", a->process,
             a->alive ? "true" : "false", a->alive && a->in_system ? "true" : "false", i == s->culprit ? "true" : "false");
     json_stack(out, &a->stack);
+    if (s->scripted) json_script(out, &a->script);
     fprintf(out, "}");
   }
   fprintf(out, "],\"steps\":[");
@@ -359,6 +385,7 @@ void story_print_json(const story_t *s, FILE *out) {
       fprintf(out, ",\"stack\":");
       json_stack(out, &t->stack);
     }
+    if (s->scripted) json_script(out, &t->script);
     fprintf(out, "}");
   }
   fprintf(out, "],\"blocks\":[");

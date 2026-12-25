@@ -7,6 +7,7 @@
 
 #include "box.h"
 #include "names.h"
+#include "python.h"
 
 enum step_kind { STEP_ACCESS, STEP_SYSCALL, STEP_STOP, STEP_GO, STEP_SKIPPED };
 
@@ -27,6 +28,7 @@ typedef struct {
   uint64_t expected;
   uint32_t writer;         // NOBODY if the value was there from the start
   trace_t writer_stack;
+  script_t script;         // where the thread stood in its Python code
 } step_t;
 
 typedef struct {
@@ -37,6 +39,7 @@ typedef struct {
   bool in_system;          // it waited in the kernel then
   int signal;              // it was ended by this signal, 0 if not
   trace_t stack;           // where it stood last
+  script_t script;         // and in its Python code, if it lives
 } actor_t;
 
 // A block of heap memory that is mentioned in some step. The first one is called A.
@@ -58,6 +61,7 @@ typedef struct {
   piece_t pieces[MOST_PIECES];
   uint32_t piece_count;
   char *output;
+  bool scripted;           // a Python interpreter ran
 } story_t;
 
 story_t *explain(box_t *b, const departures_t *departures);

@@ -435,6 +435,39 @@ static void tell_departures(telling_t *t, const departures_t *departures, bool d
   }
 }
 
+// ---- the lines of Python ----
+
+typedef struct {
+  moments_t moments;       // those of the steps
+  story_t *story;
+  const names_t *names;
+} reading_t;
+
+static void read_step(moments_t *at, const watch_t *w, machine_t *m, uint32_t index) {
+  reading_t *r = (reading_t *)at;
+  step_t *s = &r->story->steps[index];
+  if (s->kind == STEP_GO || s->kind == STEP_SKIPPED) return;
+  s->script = python_frame(&m->cpu, r->names, s->thread, w->threads[s->thread].space);
+}
+
+// Reading at every event would slow everything down. Schedules repeat exactly, so once it is known
+// what to tell, another run reads just those moments, and where everyone stands at its end.
+static void read_scripts(box_t *b, const departures_t *departures, watch_t *w, const telling_t *t) {
+  story_t *story = t->story;
+  reading_t r = {.moments = {.orders = t->orders, .count = story->step_count, .reached = read_step}, .story = story, .names = t->n};
+  uint64_t order = w->order;
+  watch_again(b, departures, w, &r.moments);
+  if (w->order != order || machine_hash(b->m) != story->state) {
+    fprintf(stderr, "heisenbox: the run for the Python lines did not repeat; this is a bug in heisenbox\n");
+    for (uint32_t i = 0; i < story->step_count; i++) free_script(&story->steps[i].script);
+    return;
+  }
+  for (uint32_t i = 0; i < story->actor_count; i++) {
+    actor_t *a = &story->actors[i];
+    if (a->alive && a->number) a->script = python_frame(&b->m->cpu, t->n, i, w->threads[i].space);
+  }
+}
+
 story_t *explain(box_t *b, const departures_t *departures) {
   files_t files = {0};
   watch_t passing = {0};
@@ -458,6 +491,8 @@ story_t *explain(box_t *b, const departures_t *departures) {
   telling_t telling = {.w = &w, .n = &n, .story = story};
   bool differs = story->culprit != NOBODY && !outcome_fails(&normal) && tell_difference(&telling, &passing, &passing_names, story->culprit);
   tell_departures(&telling, departures, differs);
+  story->scripted = python_present(&files);
+  if (story->scripted) read_scripts(b, departures, &w, &telling);
 
   free(telling.orders), free(also.entries);
   watch_free(&w), watch_free(&passing);
@@ -467,8 +502,9 @@ story_t *explain(box_t *b, const departures_t *departures) {
 }
 
 void story_free(story_t *s) {
-  for (uint32_t i = 0; i < s->step_count; i++) free_trace(&s->steps[i].stack), free_trace(&s->steps[i].writer_stack);
-  for (uint32_t i = 0; i < s->actor_count; i++) free_trace(&s->actors[i].stack);
+  for (uint32_t i = 0; i < s->step_count; i++)
+    free_trace(&s->steps[i].stack), free_trace(&s->steps[i].writer_stack), free_script(&s->steps[i].script);
+  for (uint32_t i = 0; i < s->actor_count; i++) free_trace(&s->actors[i].stack), free_script(&s->actors[i].script);
   for (uint32_t i = 0; i < s->piece_count; i++) free_trace(&s->pieces[i].made_at), free_trace(&s->pieces[i].freed_at);
   free(s->steps), free(s->actors), free(s->output), free(s);
 }

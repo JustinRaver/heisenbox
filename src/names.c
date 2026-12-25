@@ -169,3 +169,18 @@ bool name_variable(const names_t *n, uint32_t thread, uint64_t va, char *out, si
   }
   return false;
 }
+
+bool name_object(const names_t *n, uint32_t thread, const char *name, uint64_t *va) {
+  for (uint32_t at = thread; at != NOBODY; at = n->threads[at].parent) {
+    for (uint32_t i = n->mapping_count; i-- > 0;) {
+      const mapping_t *a = &n->mappings[i];
+      if (a->process != n->threads[at].process || !a->code || a->path >= n->files->count) continue;
+      const symbols_t *symbols = n->files->list[a->path].symbols;
+      uint64_t address, object;
+      if (!symbols || !symbols_find_object(symbols, name, &object) || !symbols_address(symbols, a->offset, &address)) continue;
+      *va = object - address + a->start;
+      return true;
+    }
+  }
+  return false;
+}

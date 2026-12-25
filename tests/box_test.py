@@ -240,6 +240,46 @@ def wrong_use(box):
         box.refuses(command, '--setup', 'true', './show', because='shell it needs, does not exist')
 
 
+@test
+def python_lines(box):
+    def scripts(items):
+        return [s and (s['file'], s['line'], s['function']) for s in (item['script'] for item in items)]
+
+    def line(number, function='Pool.take'):
+        return ('/app/pool.py', number, function)
+
+    for version, main in (('3.13', 'vérifier'), ('3.14', 'vérλ')):
+        result = box.call('test', '--json', '--save', f'{version}.world', './snake', version)
+        equal((result.returncode, result.stderr), (1, ''))
+        failure = json.loads(result.stdout)['failure']
+        accesses = [(s['thread'], s['access'], s['script']['line']) for s in failure['steps'] if s['step'] == 'access']
+        equal(accesses, [(2, 'read', 26), (3, 'read', 26), (3, 'write', 27), (2, 'write', 27)] + ([(1, 'read', 40)] if version == '3.13' else []))
+        equal(scripts(s for s in failure['steps'] if s['step'] == 'stop'), [line(27)])
+        equal(scripts(s for s in failure['steps'] if s['step'] == 'continue'), [None])
+        shown = box.call('replay', f'{version}.world').stdout
+        for text in ('pool.py:26 Pool.take', 'pool.py:27 Pool.take', f'pool.py:40 {main}'):
+            assert text in shown, f'{text!r} is missing in\n{shown}'
+        assert 'snake.c:2' not in shown.split('a run that passes')[0], shown
+    # The 3.14 program hangs, so its main thread lives at the end.
+    equal(scripts(failure['threads']), [line(40, 'vérλ'), None, None])
+    assert 'thread 1 (main) waits at\n    pool.py:40 vérλ\n' in shown, shown
+
+
+@test
+def python_memory_that_makes_no_sense(box):
+    for damage in ('cycle', 'pointer', 'frames', 'code', 'text', 'table', 'offsets', 'version', 'threaded'):
+        result = box.call('test', '--json', './snake', '3.14', damage)
+        equal((damage, result.returncode, result.stderr), (damage, 1, ''))
+        failure = json.loads(result.stdout)['failure']
+        equal((damage, {item['script'] for item in failure['steps'] + failure['threads']}), (damage, {None}))
+
+
+@test
+def no_python_no_script(box):
+    failure = box.search('counter')['failure']
+    assert not [item for item in failure['steps'] + failure['threads'] if 'script' in item], failure
+
+
 def run(function):
     with tempfile.TemporaryDirectory() as folder:
         try:
