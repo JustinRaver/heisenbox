@@ -1,10 +1,14 @@
 // Turns a failing schedule into the shortest one that fails in the same way.
 #include "search.h"
 
+#include <sys/mman.h>
+
 #define MOST_JOBS 4000
 #define MOST_NAMES 32
 #define LEAST_WORK 50000000000ull  // instructions that may be spent even if the search took less
 #define LEAST_ATTEMPTS 300         // the same, for failures that take long
+#define LONG 200                   // departures. It takes many attempts to leave out most of them.
+#define BATCH 256                  // attempts, between two looks at what they have cost
 #define NOT_FOUND UINT64_MAX
 
 typedef struct {
@@ -14,6 +18,8 @@ typedef struct {
   uint64_t parts, from;    // the list is cut into so many parts; the first one to leave out
   const single_t *singles;
   uint32_t name[MOST_NAMES], names;  // of the threads
+  uint64_t before;         // jobs of earlier batches
+  uint64_t *cost;          // instructions that each job of this batch has taken, in shared memory; or null
 } attempt_t;
 
 // One departure leads to another thread, which may make one or two others superfluous.
@@ -31,6 +37,9 @@ static other_way_t other_way(const attempt_t *a, uint64_t job) {
 static bool try_smaller(box_t *b, void *context, uint64_t job) {
   static departure_t *list;
   const attempt_t *a = context;
+  uint64_t *cost = a->cost ? &a->cost[job] : NULL;
+  if (cost) *cost = 0;
+  job += a->before;
   const departure_t *all = a->all->list;
   uint32_t n = a->all->count, count = 0;
   list = realloc(list, n * sizeof *list + 1);
@@ -62,6 +71,7 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
   }
   plan_t plan = a->what == SINGLE_SWITCH ? single_plan(a->singles[job]) : (plan_t){.list = list, .count = count};
   outcome_t outcome = box_run(b, &plan);
+  if (cost) *cost = outcome.instructions - b->skipped;
   return outcome_same(a->target, &outcome);
 }
 
@@ -69,16 +79,24 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
 // every computer.
 typedef struct {
   box_t *b;
-  uint64_t each, left;     // what one run costs, and what may still be spent
+  uint64_t each, left;     // what a run like the target costs, and what may still be spent
+  uint64_t *cost;
 } effort_t;
 
-// Returns the lowest job that fails like the target.
-static uint64_t try_jobs(effort_t *e, uint64_t jobs, attempt_t *a) {
-  uint64_t most = e->left / e->each;
-  if (jobs > most) jobs = most;
-  uint64_t found = jobs ? box_run_jobs(e->b, jobs, try_smaller, a) : 0;
-  e->left -= (found < jobs ? found + 1 : jobs) * e->each;
-  return found < jobs ? found : NOT_FOUND;
+// Returns the lowest job that fails like the target. Spends no more than a part of the effort.
+static uint64_t try_jobs(effort_t *e, uint64_t jobs, attempt_t *a, uint64_t part) {
+  uint64_t may_spend = e->left / part;
+  a->cost = e->cost;
+  for (a->before = 0; a->before < jobs && may_spend; a->before += BATCH) {
+    uint64_t batch = jobs - a->before < BATCH ? jobs - a->before : BATCH, found = box_run_jobs(e->b, batch, try_smaller, a);
+    for (uint64_t i = 0; i < batch && i <= found; i++) {
+      uint64_t cost = e->cost[i] < may_spend ? e->cost[i] : may_spend;
+      may_spend -= cost;
+      e->left -= cost;
+    }
+    if (found < batch) return a->before + found;
+  }
+  return NOT_FOUND;
 }
 
 static void remove_range(departures_t *d, uint32_t from, uint32_t to) {
@@ -92,7 +110,7 @@ static void leave_out(effort_t *e, const outcome_t *target, departures_t *d) {
   attempt_t a = {.target = target, .all = d, .what = WITHOUT_PART};
   for (a.parts = 1; d->count;) {
     if (a.parts > d->count) a.parts = d->count;
-    uint64_t found = try_jobs(e, a.parts, &a);
+    uint64_t found = try_jobs(e, a.parts, &a, 1);
     if (found != NOT_FOUND) {
       uint64_t part = (a.from + found) % a.parts;
       remove_range(d, (uint32_t)(part * d->count / a.parts), (uint32_t)((part + 1) * d->count / a.parts));
@@ -116,7 +134,7 @@ static void go_other_ways(effort_t *e, const outcome_t *target, departures_t *d)
     if (!s->threads[i].system) a.name[a.names++] = s->threads[i].name;
   while (d->count > 1) {
     uint64_t jobs = (uint64_t)d->count * d->count * d->count * a.names;
-    uint64_t found = jobs <= MOST_JOBS ? try_jobs(e, jobs, &a) : NOT_FOUND;
+    uint64_t found = jobs <= MOST_JOBS ? try_jobs(e, jobs, &a, 1) : NOT_FOUND;
     if (found == NOT_FOUND) return;
     other_way_t o = other_way(&a, found);
     d->list[o.changed].next = o.next;
@@ -129,31 +147,32 @@ static void go_other_ways(effort_t *e, const outcome_t *target, departures_t *d)
 // Most failures need a single departure, so this is worth a try before all others.
 static bool one_is_enough(effort_t *e, const outcome_t *target, departures_t *d) {
   attempt_t a = {.target = target, .all = d, .what = ONLY_ONE};
-  uint64_t found = d->count <= MOST_JOBS && d->count <= e->left / e->each / 2 ? try_jobs(e, d->count, &a) : NOT_FOUND;
+  uint64_t found = d->count <= MOST_JOBS && d->count <= e->left / e->each / 2 ? try_jobs(e, d->count, &a, 1) : NOT_FOUND;
   if (found == NOT_FOUND) return false;
   d->list[0] = d->list[found];
   d->count = 1;
   return true;
 }
 
-// Every departure is needed now, but another schedule may need fewer: one forced switch, or
-// two others of the full list.
-static void look_elsewhere(effort_t *e, const search_t *s, const outcome_t *target, const departures_t *all, departures_t *d) {
+// Another schedule may need fewer departures: the default order with one forced switch.
+static bool one_switch_is_enough(effort_t *e, const search_t *s, const outcome_t *target, departures_t *d) {
   static single_t singles[MOST_JOBS];
-  attempt_t a = {.target = target, .all = all, .what = SINGLE_SWITCH, .singles = singles};
-  if (d->count > 1) {
-    uint64_t jobs = list_singles(s, singles, MOST_JOBS), found = try_jobs(e, jobs, &a);
-    if (found != NOT_FOUND) {
-      outcome_t outcome;
-      plan_t plan = single_plan(singles[found]);
-      free(d->list);
-      *d = box_record(e->b, &plan, &outcome);
-    }
-  }
-  a.what = ONLY_TWO;
+  attempt_t a = {.target = target, .all = d, .what = SINGLE_SWITCH, .singles = singles};
+  uint64_t found = try_jobs(e, list_singles(s, singles, MOST_JOBS), &a, d->count > LONG ? 4 : 1);
+  if (found == NOT_FOUND) return false;
+  outcome_t outcome;
+  plan_t plan = single_plan(singles[found]);
+  free(d->list);
+  *d = box_record(e->b, &plan, &outcome);
+  return true;
+}
+
+// Every departure is needed now, but two others of the full list may be enough.
+static void look_for_two(effort_t *e, const outcome_t *target, const departures_t *all, departures_t *d) {
+  attempt_t a = {.target = target, .all = all, .what = ONLY_TWO};
   uint64_t jobs = (uint64_t)all->count * (all->count - 1) / 2;
   if (d->count > 2 && jobs <= MOST_JOBS) {
-    uint64_t found = try_jobs(e, jobs, &a);
+    uint64_t found = try_jobs(e, jobs, &a, 1);
     if (found == NOT_FOUND) return;
     uint32_t first = 0;
     for (uint64_t row = all->count - 1; found >= row; row--) found -= row, first++;
@@ -187,14 +206,16 @@ static departures_t shortest(const search_t *s, const outcome_t *target, const d
   box_t *b = s->b;
   departures_t d = copy_of(all);
   uint64_t each = target->instructions < b->instruction_limit ? target->instructions : b->instruction_limit;
-  effort_t e = {.b = b, .each = each - b->skipped + 1};
+  effort_t e = {.b = b, .each = each - b->skipped + 1, .cost = shared_memory(BATCH * sizeof *e.cost)};
   e.left = s->instructions > LEAST_WORK ? s->instructions : LEAST_WORK;
   if (e.left < LEAST_ATTEMPTS * e.each) e.left = LEAST_ATTEMPTS * e.each;
-  if (!one_is_enough(&e, target, &d)) {
+  bool is_long = d.count > LONG;
+  if (!one_is_enough(&e, target, &d) && !(is_long && one_switch_is_enough(&e, s, target, &d))) {
     leave_out(&e, target, &d);
     go_other_ways(&e, target, &d);
-    if (all->count) look_elsewhere(&e, s, target, all, &d);
+    if (d.count > 1 && (is_long || !one_switch_is_enough(&e, s, target, &d))) look_for_two(&e, target, all, &d);
   }
+  munmap(e.cost, BATCH * sizeof *e.cost);
   shorten_delays(b, target, &d);
 
   // A departure may name a thread that cannot run then. Writes down what really happens.

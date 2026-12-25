@@ -391,7 +391,7 @@ H(ecall) {
   if (c->prv == PRV_U) {
     c->trap_cause = CAUSE_ECALL_U;
     c->trap_value = 0;
-    c->clocks_set |= syscall_sets_clocks(X(17), X(10));
+    c->surprises |= syscall_brings_surprises(X(17), &X(10));
 #if TRACED
     machine_user_syscall(c, PC());
 #endif

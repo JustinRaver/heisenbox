@@ -3,17 +3,22 @@
 //   loops NAME
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -32,9 +37,9 @@ static uint64_t now(void) {
 
 static void rest(void) { nanosleep(&(struct timespec){.tv_nsec = LONG_ENOUGH * 1000000}, NULL); }
 
-static pthread_t start(void *(*function)(void *)) {
+static pthread_t start(void *(*function)(void *), void *argument) {
   pthread_t t;
-  if (pthread_create(&t, NULL, function, NULL)) _exit(2);
+  if (pthread_create(&t, NULL, function, argument)) _exit(2);
   return t;
 }
 
@@ -79,15 +84,41 @@ static void reads_the_clock(void) {  // and has the same in all registers afterw
   } while (goes_on);
 }
 
+// musl asks the kernel for the time of the last tick. Other libraries find it in memory.
+static void reads_the_last_tick(void) {
+  const char *vdso = (const char *)getauxval(AT_SYSINFO_EHDR);
+  const Elf64_Ehdr *head = (const void *)vdso;
+  const Elf64_Phdr *part = (const void *)(vdso + head->e_phoff);
+  while (part->p_type != PT_DYNAMIC) part++;
+  const Elf64_Sym *symbol = NULL;
+  const char *names = NULL;
+  for (const Elf64_Dyn *d = (const void *)(vdso + part->p_offset); d->d_tag; d++) {
+    if (d->d_tag == DT_SYMTAB) symbol = (const void *)(vdso + d->d_un.d_ptr);
+    if (d->d_tag == DT_STRTAB) names = vdso + d->d_un.d_ptr;
+  }
+  while (strcmp(names + symbol->st_name, "__vdso_clock_gettime")) symbol++;
+  int (*get)(clockid_t, struct timespec *) = (int (*)(clockid_t, struct timespec *))(vdso + symbol->st_value);
+  struct timespec start, t;
+  get(CLOCK_MONOTONIC_COARSE, &start);
+  do get(CLOCK_MONOTONIC_COARSE, &t);
+  while ((t.tv_sec - start.tv_sec) * 1000 + (t.tv_nsec - start.tv_nsec) / 1000000 < LONG_ENOUGH);
+}
+
 static void waits_for_an_alarm(void) {
   signal(SIGALRM, raise_flag);
   setitimer(ITIMER_REAL, &(struct itimerval){.it_value.tv_usec = LONG_ENOUGH * 1000}, NULL);
   while (!flag) {}
 }
 
+static void *waits_for_all_alarms(void *unused) {
+  while (flag < 6) {}
+  return unused;
+}
+
 static void waits_for_many_alarms(void) {
   struct timeval often = {.tv_usec = LONG_ENOUGH * 1000 / 4};
   signal(SIGALRM, raise_flag);
+  start(waits_for_all_alarms, NULL);
   setitimer(ITIMER_REAL, &(struct itimerval){often, often}, NULL);
   while (flag < 6) {}
 }
@@ -99,8 +130,77 @@ static void *sleeps(void *unused) {
 }
 
 static void waits_for_a_sleeper(void) {
-  start(sleeps);
+  start(sleeps, NULL);
   while (!flag) sched_yield();
+}
+
+static void *uses_the_processor(void *unused) {  // for so long, all threads together
+  clock_nanosleep(CLOCK_PROCESS_CPUTIME_ID, 0, &(struct timespec){.tv_nsec = LONG_ENOUGH * 1000000}, NULL);
+  flag = 1;
+  return unused;
+}
+
+static void waits_for_processor_time(void) {
+  start(uses_the_processor, NULL);
+  while (!flag) {}
+}
+
+static void waits_for_the_limit(void) {
+  signal(SIGXCPU, raise_flag);
+  if (setrlimit(RLIMIT_CPU, &(struct rlimit){1, 5})) _exit(2);
+  while (!flag) {}
+}
+
+static void *sleeps_until(void *end) {
+  clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, end, NULL);
+  flag = 1;
+  return NULL;
+}
+
+static void waits_with_a_clock_set_back(void) {
+  struct timespec now, end;
+  clock_gettime(CLOCK_REALTIME, &now);
+  end = now;
+  end.tv_nsec += 1000000;
+  if (end.tv_nsec >= 1000000000) end.tv_sec++, end.tv_nsec -= 1000000000;
+  start(sleeps_until, &end);
+  sched_yield();
+  now.tv_nsec -= LONG_ENOUGH * 1000000;
+  if (now.tv_nsec < 0) now.tv_sec--, now.tv_nsec += 1000000000;
+  if (clock_settime(CLOCK_REALTIME, &now)) _exit(2);
+  while (!flag) {}
+}
+
+static void be_urgent(void) {
+  struct sched_param real, wanted = {.sched_priority = 10};
+  int policy;
+  if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &wanted)) _exit(2);
+  if (pthread_getschedparam(pthread_self(), &policy, &real) || policy != SCHED_FIFO || real.sched_priority != 10) _exit(2);
+}
+
+static void waits_urgently(void) {
+  start(sleeps, NULL);
+  be_urgent();
+  while (!flag) {}
+}
+
+static void *works_once_in_a_period(void *unused) {
+  struct {
+    uint32_t size, policy;
+    uint64_t flags;
+    int32_t nice;
+    uint32_t priority;
+    uint64_t runtime, deadline, period;
+  } how = {.size = sizeof how, .policy = 6, .runtime = 1000000, .deadline = LONG_ENOUGH * 1000000, .period = LONG_ENOUGH * 1000000};
+  if (syscall(SYS_sched_setattr, 0, &how, 0)) _exit(2);
+  sched_yield();
+  flag = 1;
+  return unused;
+}
+
+static void waits_for_a_period(void) {
+  start(works_once_in_a_period, NULL);
+  while (!flag) {}
 }
 
 static void *waits_with_a_limit(void *unused) {
@@ -118,7 +218,7 @@ static void *waits_with_a_limit(void *unused) {
 }
 
 static void waits_for_a_timeout(void) {
-  start(waits_with_a_limit);
+  start(waits_with_a_limit, NULL);
   while (!flag) {}
 }
 
@@ -133,7 +233,7 @@ static void *blinks(void *unused) {
 }
 
 static void waits_for_glimpses(void) {
-  start(blinks);
+  start(blinks, NULL);
   for (int i = 0; i < 3; i++) {
     while (!flag) {}
     while (flag) {}
@@ -232,7 +332,7 @@ static void *takes(void *unused) {
 }
 
 static void waits_for_a_spinlock(void) {
-  pthread_t t[] = {start(takes), start(takes), start(takes)};
+  pthread_t t[] = {start(takes, NULL), start(takes, NULL), start(takes, NULL)};
   for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
 }
 
@@ -242,7 +342,28 @@ static void *waits_for_other(void *unused) {
 }
 
 static void two_wait(void) {
-  start(waits_for_other);
+  start(waits_for_other, NULL);
+  while (!flag) {}
+}
+
+static void one_is_urgent(void) {
+  be_urgent();
+  two_wait();
+}
+
+static void *posts(void *semaphore) {
+  sem_post(semaphore);
+  return NULL;
+}
+
+static void did_not_need_the_time(void) {
+  sem_t semaphore;
+  struct timespec end;
+  clock_gettime(CLOCK_REALTIME, &end);
+  end.tv_sec += 60;
+  sem_init(&semaphore, 0, 0);
+  start(posts, &semaphore);
+  if (sem_timedwait(&semaphore, &end)) _exit(2);
   while (!flag) {}
 }
 
@@ -271,10 +392,13 @@ static const struct {
   const char *name;
   void (*run)(void);
 } loops[] = {LOOP(counts_in_memory), LOOP(counts_in_registers), LOOP(counts_in_floats), LOOP(asks_for_the_time), LOOP(reads_the_clock),
+             LOOP(reads_the_last_tick), LOOP(waits_for_processor_time), LOOP(waits_for_the_limit), LOOP(waits_with_a_clock_set_back),
+             LOOP(waits_urgently), LOOP(waits_for_a_period),
              LOOP(waits_for_an_alarm), LOOP(waits_for_many_alarms), LOOP(waits_for_a_sleeper), LOOP(waits_for_a_timeout),
              LOOP(waits_for_glimpses), LOOP(waits_for_the_network), LOOP(waits_for_a_process), LOOP(waits_for_a_signal),
              LOOP(waits_for_a_byte), LOOP(reads_a_file),
              LOOP(does_nothing), LOOP(follows_a_ring), LOOP(calls_functions), LOOP(waits_for_a_spinlock), LOOP(two_wait),
+             LOOP(one_is_urgent), LOOP(did_not_need_the_time),
              LOOP(looks_under_a_lock), LOOP(reads_an_empty_pipe), LOOP(polls_an_empty_pipe)};
 
 int main(int argc, char **argv) {

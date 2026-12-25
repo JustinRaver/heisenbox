@@ -104,7 +104,8 @@ static uint64_t physical(circle_t *c, machine_t *m, uint64_t va) {
 // alone uses is part of its state, even if it changes. Any other change is one for everybody.
 static void use(circle_t *c, machine_t *m, uint64_t va, bool changes) {
   uint32_t self = c->thread;
-  uint64_t word = (physical(c, m, va) >> 3) + 1;
+  uint64_t pa = physical(c, m, va), word = (pa >> 3) + 1;
+  if ((pa & PAGE_MASK) == m->clock_page) something_changed(c);
   uint32_t *owner = changes ? map_put(&c->owners, word) : map_get(&c->owners, word);
   if (!owner || *owner == self + 1) return;
   bool news = changes || *owner != OF_SEVERAL;
@@ -183,7 +184,15 @@ static void see_event(observer_t *o, machine_t *m, const uint64_t *arg) {
 
 // ---- the look ----
 
+static bool somebody_will_wake_up(const machine_t *m) {
+  const schedule_t *s = &m->schedule;
+  for (uint32_t i = 0; i < s->thread_count; i++)
+    if (s->threads[i].alarm > machine_time(m)) return true;
+  return false;
+}
+
 enum stop_reason circle_look(machine_t *m, uint64_t limit) {
+  if (m->cpu.surprises) return STOP_LIMIT;
   circle_t c = {.observer = {.access = see_access, .fault = see_fault, .syscall = see_syscall, .resumed = see_resumed,
                              .call = see_call, .choice = see_choice, .event = see_event},
                 .inner = m->observer, .version = 1, .clock_reads = m->cpu.clock_reads};
@@ -207,7 +216,7 @@ enum stop_reason circle_look(machine_t *m, uint64_t limit) {
     // In a circle everybody has shown after one turn what memory they use, and after another one that they come back.
     uint64_t turn = (uint64_t)PIECES_PER_TURN * s->runnable;
     if (pieces >= (c.ever ? 2 * turn + FIRST_PIECES : FIRST_PIECES) && (changed || !quiet)) break;
-    if (reason == STOP_LIMIT && quiet >= SETTLED && s->last_alarm <= machine_time(m) && !m->cpu.clocks_set) reason = STOP_CIRCLE;
+    if (reason == STOP_LIMIT && quiet >= SETTLED && !m->cpu.surprises && !somebody_will_wake_up(m)) reason = STOP_CIRCLE;
   }
 
   m->observer = c.inner;

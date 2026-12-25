@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { TIMERFD_SETTIME = 86, EXIT_GROUP = 94, SETITIMER = 103, TIMER_SETTIME = 110, SOCKET = 198, MUNMAP = 215, MREMAP = 216, CLONE = 220, EXECVE = 221, MMAP = 222, MPROTECT = 226, MADVISE = 233, EXECVEAT = 281, IO_URING_SETUP = 425, CLONE3 = 435 };
+enum { EXIT_GROUP = 94, MUNMAP = 215, MREMAP = 216, CLONE = 220, EXECVE = 221, MMAP = 222, MPROTECT = 226, MADVISE = 233, EXECVEAT = 281, CLONE3 = 435 };
 
 typedef struct {
   const char *name;  // null if unknown
@@ -27,13 +27,10 @@ bool syscall_takes_memory(uint64_t number, const uint64_t *arg, uint64_t *from, 
 
 // Whether other memory is found at these addresses after the call than before.
 bool syscall_replaces_memory(uint64_t number, const uint64_t *arg, uint64_t result, uint64_t *from, uint64_t *to);
-// Whether the kernel may do something for the program later, at a time that nobody can know: when a timer
-// rings for the second time, or when a network protocol is tired of waiting.
-static inline bool syscall_sets_clocks(uint64_t number, uint64_t first) {
-  enum { AF_INET = 2, AF_INET6 = 10 };
-  return number == TIMERFD_SETTIME || number == SETITIMER || number == TIMER_SETTIME || number == IO_URING_SETUP ||
-         (number == SOCKET && (first == AF_INET || first == AF_INET6));
-}
+// Whether something may happen later that no thread does, at a time that the guest does not report: a timer
+// rings for the second time, a process has used up its share of the processor, or a network protocol is
+// tired of waiting. `arg` holds the arguments.
+bool syscall_brings_surprises(uint64_t number, const uint64_t *arg);
 
 // Whether everything in the kernel is as before after a call with this result.
 bool syscall_changes_nothing(uint64_t number, uint64_t result);

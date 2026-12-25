@@ -14,6 +14,7 @@ void coverage_begin(coverage_t *v) {
   v->run++;
   v->last = NOBODY;
   v->code_count = 0;
+  v->too_much_code = false;
 }
 
 static void count(coverage_t *v, uint32_t first, uint32_t second, enum meeting how, bool held) {
@@ -42,7 +43,11 @@ void coverage_touch(coverage_t *v, uint64_t place, uint32_t thread, uint32_t poi
 
 void coverage_code(coverage_t *v, code_page_t *page, uint32_t slot) {
   uint64_t key = code_key(page, slot);
-  if (v->code_count == MOST_NEW_CODE || map_get(v->known, key)) return;
+  if (map_get(v->known, key)) return;
+  if (v->code_count == MOST_NEW_CODE) {
+    v->too_much_code = true;
+    return;
+  }
   v->code[v->code_count].key = key;
   v->code[v->code_count].page = page;
   v->code[v->code_count].pfn = page->pfn;
@@ -50,6 +55,10 @@ void coverage_code(coverage_t *v, code_page_t *page, uint32_t slot) {
 }
 
 void coverage_end(coverage_t *v, cpu_t *c) {
+  if (v->too_much_code) {
+    cpu_flush_code(c);
+    return;
+  }
   for (uint32_t i = 0; i < v->code_count; i++) {
     code_page_t *page = c->code[v->code[i].pfn];
     if (page && page == v->code[i].page) page->ops[v->code[i].slot].fn = page->decode;

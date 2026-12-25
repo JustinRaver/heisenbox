@@ -39,6 +39,7 @@ enum event {
   EVENT_WAKE,
   EVENT_YIELD,
   EVENT_TIMER,            // nanoseconds
+  EVENT_CLOCK,            // physical address of the page in which programs find the time of the last tick
   EVENT_FREE,             // physical address and size of pages that nobody uses any more
   EVENT_COPY,             // physical addresses of a page and of the copy with which the process goes on
 };
@@ -86,6 +87,7 @@ typedef struct {
   uint32_t met[WHY_KINDS];
   uint32_t ticks;         // since it was last chosen
   uint64_t resume_at;     // it was stopped before this instruction and is to pass it now
+  uint64_t alarm;         // when it wakes up by itself at the latest, on the machine's clock
   int64_t priority;
 } thread_t;
 
@@ -125,7 +127,7 @@ typedef struct {
   thread_t *threads;
   uint32_t thread_count, last;
   bool started, yielded, woke;
-  uint64_t begun_at, timers[TIMERS], last_alarm;
+  uint64_t begun_at, timers[TIMERS];
 } schedule_saved_t;
 
 typedef struct {
@@ -136,7 +138,6 @@ typedef struct {
   uint32_t runnable;      // how many could run then, itself included
   uint64_t last_choice;   // and when that was, on the machine's clock
   uint64_t timers[TIMERS];
-  uint64_t last_alarm;    // when all timers that were started so far have ended, on the machine's clock
   bool started;
   uint32_t older;         // threads that existed when the test began. The next one is its first.
   uint64_t begun_at;      // the instruction count at the first choice. From then on points count.

@@ -18,11 +18,12 @@
 #include <linux/uaccess.h>
 #include <asm/processor.h>
 #include <asm/sbi.h>
+#include <vdso/datapage.h>
 
 #define EXTENSION 0x09484258
 
 enum { CALL_CHOOSE, CALL_EVENT, CALL_OUTPUT, CALL_INPUT, CALL_START, CALL_EXIT };
-enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER, EVENT_FREE, EVENT_COPY };
+enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER, EVENT_CLOCK, EVENT_FREE, EVENT_COPY };
 enum { IOCTL_STREAM = 0x4801, IOCTL_START = 0x4802, IOCTL_EXIT = 0x4803 };
 
 static bool present __ro_after_init;
@@ -205,6 +206,8 @@ static int __init heisenbox_early_init(void)
 {
 	present = sbi_probe_extension(EXTENSION) > 0;
 	heisenbox_fork(current); /* process 1 is older than this hook */
+	/* Programs find the time of the last tick in this page, without a system call. */
+	tell(EVENT_CLOCK, current, __pa_symbol(vdso_k_time_data), 0, 0, 0);
 	return 0;
 }
 early_initcall(heisenbox_early_init);

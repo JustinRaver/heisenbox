@@ -27,6 +27,7 @@ typedef struct {
     uint32_t pfn, slot;
   } code[MOST_NEW_CODE];  // what this run executed besides
   uint32_t code_count;
+  bool too_much_code;     // there was more
 } coverage_t;
 
 // Where `counts` has the meetings of two instructions of different threads: the second one read

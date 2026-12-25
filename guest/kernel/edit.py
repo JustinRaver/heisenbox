@@ -30,8 +30,9 @@ static struct sched_entity *heisenbox_pick(struct cfs_rq *cfs_rq)
 		se = __node_2_se(node);
 		if (task_of(se)->flags & PF_KTHREAD)
 			return se;
-		if (!heisenbox_offer(task_of(se), n++))
-			return NULL;
+		if (!heisenbox_offer(task_of(se), n))
+			break;
+		n++;
 	}
 	choice = heisenbox_choose(n);
 	if (choice < 0 || choice >= n)
@@ -98,6 +99,11 @@ static struct sched_entity *heisenbox_pick(struct cfs_rq *cfs_rq)
 	 * Are we the only task in the tree?
 	 */
 """),
+    ("kernel/sched/syscalls.c", "#include <linux/cpuset.h>\n", "#include <linux/cpuset.h>\n#include <linux/heisenbox.h>\n"),
+    # A thread with a real-time policy would run whenever it likes. Here it is one of many, as it is
+    # for the threads on the other processors of a real computer.
+    ("kernel/sched/syscalls.c", "\telse if (rt_policy(policy))\n\t\tprio = MAX_RT_PRIO - 1 - rt_prio;\n",
+     "\telse if (rt_policy(policy) && !heisenbox_active)\n\t\tprio = MAX_RT_PRIO - 1 - rt_prio;\n"),
     ("kernel/fork.c", "#include <linux/init_task.h>\n", "#include <linux/init_task.h>\n#include <linux/heisenbox.h>\n"),
     ("kernel/fork.c", "\tperf_event_fork(p);\n", "\tperf_event_fork(p);\n\theisenbox_fork(p);\n"),
     ("kernel/exit.c", '#include "exit.h"\n', '#include <linux/heisenbox.h>\n\n#include "exit.h"\n'),

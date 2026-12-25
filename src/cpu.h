@@ -146,7 +146,7 @@ struct cpu {
   uint64_t sie, sip;
   uint64_t stvec, sscratch, sepc, scause, stval, satp, scounteren, senvcfg;
   uint64_t lr_addr, lr_value, lr_pc;
-  bool clocks_set;         // see syscall_sets_clocks()
+  bool surprises;          // see syscall_brings_surprises()
 
   // What the interpreter keeps for itself.
   data_tlb_t *data;        // translation tables of the current privilege

@@ -15,7 +15,7 @@ struct vm_area_struct;
 /* The interrupt with which the machine takes the processor from the running thread. */
 #define HEISENBOX_IRQ 24
 
-#define HEISENBOX_CHOICES 1024
+#define HEISENBOX_CHOICES 4096 /* as many threads as the machine below knows */
 
 extern bool heisenbox_active;
 

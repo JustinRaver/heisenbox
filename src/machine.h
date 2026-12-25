@@ -62,6 +62,7 @@ struct machine {
   uint64_t warp;          // machine time minus instructions executed: the waiting that was skipped
   uint64_t timer;         // machine time of the next timer interrupt
   uint64_t deadline;      // machine time at which to give up
+  uint64_t clock_page;    // physical address of the memory where programs find the time of the last tick
 
   bool stop_now;
   enum stop_reason reason;

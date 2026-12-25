@@ -139,7 +139,7 @@ static int64_t sbi_console(machine_t *m, uint64_t function, const uint64_t *a, u
 static int64_t sbi_heisenbox(machine_t *m, uint64_t function, const uint64_t *a, uint64_t *value) {
   switch (function) {
     case CALL_CHOOSE: {
-      int64_t choice = a[1] <= 1024 ? schedule_choose(m, a[0], a[1]) : -1;
+      int64_t choice = a[1] <= MAX_THREADS ? schedule_choose(m, a[0], a[1]) : -1;
       *value = (uint64_t)choice;
       return choice < 0 ? SBI_NOT_SUPPORTED : SBI_OK;
     }
@@ -162,7 +162,7 @@ static int64_t sbi_heisenbox(machine_t *m, uint64_t function, const uint64_t *a,
     }
     case CALL_START:
       schedule_start(&m->schedule);
-      m->cpu.clocks_set = false;  // the agent has set up the network
+      m->cpu.surprises = false;  // the agent has set up the network
       machine_stop(m, STOP_START);
       return SBI_OK;
     case CALL_EXIT:

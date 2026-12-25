@@ -398,10 +398,11 @@ def takes_long_to_fail(box):
 
 @test
 def loops(box):
-    end = '''counts_in_memory counts_in_registers counts_in_floats asks_for_the_time reads_the_clock waits_for_an_alarm
+    end = '''counts_in_memory counts_in_registers counts_in_floats asks_for_the_time reads_the_clock reads_the_last_tick
+             waits_for_processor_time waits_for_the_limit waits_with_a_clock_set_back waits_urgently waits_for_a_period waits_for_an_alarm
              waits_for_many_alarms waits_for_a_sleeper waits_for_a_timeout waits_for_glimpses waits_for_the_network
              waits_for_a_process waits_for_a_signal waits_for_a_byte reads_a_file'''.split()
-    do_not = '''does_nothing follows_a_ring calls_functions waits_for_a_spinlock two_wait looks_under_a_lock
+    do_not = '''does_nothing follows_a_ring calls_functions waits_for_a_spinlock two_wait one_is_urgent did_not_need_the_time looks_under_a_lock
                 reads_an_empty_pipe polls_an_empty_pipe'''.split()
 
     def run_loop(name):

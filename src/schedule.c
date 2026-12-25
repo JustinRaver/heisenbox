@@ -115,11 +115,15 @@ thread_t *schedule_find(schedule_t *s, uint64_t task) {
   return at && *at ? &s->threads[*at - 1] : NULL;
 }
 
-static void thread_created(schedule_t *s, const uint64_t *arg, uint32_t age) {
-  if (s->thread_count == MAX_THREADS) return;
+static void thread_created(machine_t *m, const uint64_t *arg) {
+  schedule_t *s = &m->schedule;
+  if (s->thread_count == MAX_THREADS) {
+    m->cpu.surprises = true;
+    return;
+  }
   thread_t *parent = schedule_find(s, arg[4]);
   thread_t *t = &s->threads[s->thread_count++];
-  *t = (thread_t){.task = arg[1], .comm = arg[5], .pid = (int32_t)arg[2], .process = (int32_t)arg[3], .system = arg[2] == 1, .age = age};
+  *t = (thread_t){.task = arg[1], .comm = arg[5], .pid = (int32_t)arg[2], .process = (int32_t)arg[3], .system = arg[2] == 1, .age = m->mapping_count};
   t->parent = parent ? (uint32_t)(parent - s->threads) : NOBODY;
   t->name = (uint32_t)mix(parent ? parent->name : 0, parent ? ++parent->children : 0);
   t->priority = random_priority(s, t);
@@ -138,8 +142,7 @@ void schedule_start(schedule_t *s) {
 
 void schedule_save(const schedule_t *s, schedule_saved_t *saved) {
   *saved = (schedule_saved_t){.threads = malloc(s->thread_count * sizeof *s->threads + 1), .thread_count = s->thread_count, .last = s->last,
-                              .started = s->started, .yielded = s->yielded, .woke = s->woke, .begun_at = s->begun_at,
-                              .last_alarm = s->last_alarm};
+                              .started = s->started, .yielded = s->yielded, .woke = s->woke, .begun_at = s->begun_at};
   if (!saved->threads) abort();
   memcpy(saved->threads, s->threads, s->thread_count * sizeof *s->threads);
   memcpy(saved->timers, s->timers, sizeof s->timers);
@@ -155,7 +158,6 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->runnable = 1;
   s->started = saved->started;
   s->begun_at = s->departed_at = saved->begun_at;
-  s->last_alarm = saved->last_alarm;
   map_clear(&s->by_task);
   for (uint32_t i = 0; i < s->thread_count; i++) *map_put(&s->by_task, s->threads[i].task) = i + 1;
   memcpy(s->timers, saved->timers, sizeof s->timers);
@@ -165,9 +167,9 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->delay = 0;
 }
 
-static void timer_started(schedule_t *s, uint64_t now, uint64_t ns) {
+static void timer_started(schedule_t *s, thread_t *t, uint64_t now, uint64_t ns) {
   if (!s->started || !ns) return;
-  if (now + ns > s->last_alarm) s->last_alarm = now + ns;
+  if (t) t->alarm = now + ns;
   uint64_t *longest = &s->timers[63 - __builtin_clzll(ns)];
   if (ns > *longest) *longest = ns;
 }
@@ -176,7 +178,7 @@ static void take_note(machine_t *m, const uint64_t *arg) {
   schedule_t *s = &m->schedule;
   thread_t *t = schedule_find(s, arg[1]);
   switch (arg[0]) {
-    case EVENT_FORK: thread_created(s, arg, m->mapping_count); break;
+    case EVENT_FORK: thread_created(m, arg); break;
     case EVENT_EXIT:
       if (t) t->ended = ++s->endings, t->end_code = (int64_t)arg[2], t->end_pc = arg[3];
       break;
@@ -184,9 +186,10 @@ static void take_note(machine_t *m, const uint64_t *arg) {
       if (t && !t->system) s->woke = true;
       break;
     case EVENT_YIELD: s->yielded = true; break;
-    case EVENT_TIMER: timer_started(s, machine_time(m), arg[2]); break;
+    case EVENT_TIMER: timer_started(s, t, machine_time(m), arg[2]); break;
     case EVENT_EXEC: machine_program_started(m, t); break;
     case EVENT_MMAP: machine_program_mapped(m, t, arg[2], arg[3], arg[4], arg[5]); break;
+    case EVENT_CLOCK: m->clock_page = arg[2]; break;
   }
 }
 
@@ -332,6 +335,7 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
   s->passed = false;
   s->favoured = 0;
   s->runnable = (uint32_t)count;
+  s->threads[chosen].alarm = 0;
   s->last_choice = machine_time(m);
   if (m->observer && m->observer->choice) m->observer->choice(m->observer, m, &made);
   s->last = chosen;
