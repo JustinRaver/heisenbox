@@ -55,15 +55,15 @@ typedef struct {
 // Recognizes the function by its name, null if that is unknown.
 enum allocator allocator_named(const char *function);
 
-// Whether a function with this name belongs to the inside of a malloc.
+// Whether a function of a library with this name belongs to the inside of a malloc.
 bool allocator_part(const char *function);
 
 void heap_init(heap_t *h);
 void heap_free(heap_t *h);
 void heap_call(heap_t *h, allocation_t *a, int32_t process, uint32_t thread, uint64_t now);
 
-// `name` is the name of the thread that is the same in every run.
-void heap_return(heap_t *h, machine_t *m, const allocation_t *a, uint64_t result, int32_t process, uint32_t thread, uint32_t name, uint64_t now);
+// `name` is the name of the thread that is the same in every run. Returns the new block, or NO_BLOCK.
+uint32_t heap_return(heap_t *h, machine_t *m, const allocation_t *a, uint64_t result, int32_t process, uint32_t thread, uint32_t name, uint64_t now);
 
 // The memory gets another use: what was there is no block any more.
 void heap_forget(heap_t *h, int32_t process, uint64_t start, uint64_t size);

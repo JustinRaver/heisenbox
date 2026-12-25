@@ -73,7 +73,7 @@ static void value_text(uint64_t v, const step_t *step, const char *target, char 
   if (step->size == 4) s = (int32_t)v;
   if (step->size == 2 && step->has_sign) s = (int16_t)v;
   if (step->size == 1 && step->has_sign) s = (int8_t)v;
-  if (*target) snprintf(out, room, "0x%llx <%s>", (unsigned long long)v, target);
+  if (*target) snprintf(out, room, "&%s", target);
   else if (s >= -9999999 && s <= 99999999) snprintf(out, room, "%lld", (long long)s);
   else snprintf(out, room, "0x%llx", (unsigned long long)v);
 }
@@ -98,27 +98,42 @@ static void stop_text(const step_t *s, char *out, size_t size) {
       [WHY_POINT] = "is stopped before", [WHY_BLOCK] = "could go on now, but is left waiting at",
       [WHY_WAKE] = "is stopped after waking a thread at", [WHY_YIELD] = "gives way at", [WHY_TICK] = "is stopped at"};
   char delay[32];
+  const char *what = s->not_begun ? " it begins" : "";
   if (s->delay) {
     delay_text(s->delay, delay, sizeof delay);
-    snprintf(out, size, "is stopped for %s before", delay);
-  } else if (!s->stack.count) {
+    snprintf(out, size, "is stopped for %s before%s", delay, what);
+  } else if (!s->stack.count || (s->not_begun && s->why == WHY_BLOCK)) {
     snprintf(out, size, "could begin now, but is left waiting");
   } else {
-    snprintf(out, size, "%s", words[s->why]);
+    snprintf(out, size, "%s%s", s->not_begun ? "is stopped before" : words[s->why], what);
   }
 }
 
-static void step_text(const step_t *s, char *out, size_t size) {
+static void go_text(const story_t *story, const step_t *s, char *out, size_t size) {
+  uint32_t room = sizeof s->ran / sizeof *s->ran;
+  size_t at = (size_t)snprintf(out, size, "goes on");
+  if (!s->says_who_ran || !s->ran_count) return;
+  if (s->ran_count > room) {
+    snprintf(out + at, size - at, ", after %u others have run", s->ran_count);
+    return;
+  }
+  at += (size_t)snprintf(out + at, size - at, ", after thread%s ", s->ran_count > 1 ? "s" : "");
+  for (uint32_t i = 0; i < s->ran_count && at < size; i++)
+    at += (size_t)snprintf(out + at, size - at, "%s%u", !i ? "" : i + 1 < s->ran_count ? ", " : " and ", story->actors[s->ran[i]].number);
+  if (at < size) snprintf(out + at, size - at, " %s run", s->ran_count > 1 ? "have" : "has");
+}
+
+static void step_text(const story_t *story, const step_t *s, char *out, size_t size) {
   switch (s->kind) {
     case STEP_ACCESS: access_text(s, out, size); break;
     case STEP_SYSCALL: snprintf(out, size, "%s", s->call); break;
     case STEP_STOP: stop_text(s, out, size); break;
-    case STEP_GO: snprintf(out, size, "goes on"); break;
+    case STEP_GO: go_text(story, s, out, size); break;
     case STEP_SKIPPED: snprintf(out, size, "(%u more uses of %s)", s->skipped, s->memory); break;
   }
 }
 
-static bool has_place(const step_t *s) { return s->stack.count > 0; }
+static bool has_place(const step_t *s) { return s->stack.count > 0 && !s->not_begun; }
 
 static void step_place(const step_t *s, char *out, size_t size) {
   if (s->script.function) script_text(&s->script, out, size);
@@ -179,20 +194,33 @@ static void put_place(layout_t *l, const story_t *s, const step_t *step) {
 }
 
 static void expected_text(const step_t *step, char *out, size_t size) {
-  char value[32];
-  value_text(step->expected, step, "", value, sizeof value);
+  char value[100];
+  if (step->expected_block.size) snprintf(value, sizeof value, "%s %s block", step->expected_offset ? "an address in" : "the address of", *step->target ? "another" : "a");
+  else value_text(step->expected, step, "", value, sizeof value);
   snprintf(out, size, "a run that passes reads %s here", value);
 }
 
+// `did` and by whom, in the run that passes.
+static void deed_text(const story_t *s, const char *did, uint32_t thread, const trace_t *at, char *out, size_t size) {
+  char place[256];
+  place_text(at, NULL, place, sizeof place);
+  if (thread == NOBODY) snprintf(out, size, "%s by a thread that does not exist here, at %s", did, place);
+  else snprintf(out, size, "%s by thread %u at %s", did, s->actors[thread].number, place);
+}
+
 static void put_difference(layout_t *l, const story_t *s, const step_t *step) {
-  char text[100], place[256], line[400];
+  char text[400], line[410];
   expected_text(step, text, sizeof text);
   snprintf(line, sizeof line, "  %s", text);
   put(l, s, step->thread, bold(l->color), line);
+  if (step->expected_block.size) {
+    deed_text(s, "allocated", step->expected_block.maker, &step->expected_block.made_at, text, sizeof text);
+    snprintf(line, sizeof line, "    %s", text);
+    put(l, s, step->thread, dim(l->color), line);
+  }
   if (!step->writer_stack.count) return;
-  place_text(&step->writer_stack, NULL, place, sizeof place);
-  if (step->writer == NOBODY) snprintf(line, sizeof line, "    written by a thread that does not exist here, at %s", place);
-  else snprintf(line, sizeof line, "    written by thread %u at %s", s->actors[step->writer].number, place);
+  deed_text(s, "written", step->writer, &step->writer_stack, text, sizeof text);
+  snprintf(line, sizeof line, "    %s", text);
   put(l, s, step->thread, dim(l->color), line);
 }
 
@@ -219,7 +247,7 @@ static void print_steps(const story_t *s, FILE *out, int width, bool color) {
     const step_t *step = &s->steps[i];
     bool switches = step->kind == STEP_STOP || step->kind == STEP_GO;
     char text[300], line[320];
-    step_text(step, text, sizeof text);
+    step_text(s, step, text, sizeof text);
     snprintf(line, sizeof line, "%s%s", step->kind == STEP_STOP ? "|| " : step->kind == STEP_GO ? "|> " : "", text);
     put(&l, s, step->thread, switches ? bold(color) : step->kind == STEP_SKIPPED ? dim(color) : "", line);
     if (has_place(step)) put_place(&l, s, step);
@@ -436,7 +464,7 @@ void story_print_json(const story_t *s, FILE *out) {
   for (uint32_t i = 0; i < s->step_count; i++) {
     const step_t *t = &s->steps[i];
     fprintf(out, "%s{\"step\":\"%s\",\"thread\":%u,\"text\":", i ? "," : "", kinds[t->kind], s->actors[t->thread].number);
-    step_text(t, text, sizeof text);
+    step_text(s, t, text, sizeof text);
     json_string(out, text);
     if (has_place(t)) json_place(out, "place", &t->stack, &t->script);
     if (t->kind == STEP_STOP) fprintf(out, ",\"reason\":\"%s\",\"delay_ns\":%llu", whys[t->why], (unsigned long long)t->delay);
@@ -458,6 +486,14 @@ void story_print_json(const story_t *s, FILE *out) {
         fprintf(out, ",\"text\":");
         json_string(out, text);
         if (t->writer_stack.count) json_place(out, "place", &t->writer_stack, NULL);
+        const piece_t *block = &t->expected_block;
+        if (block->size) {
+          fprintf(out, ",\"block\":{\"size\":%llu,\"allocated_by\":%u,\"stack\":", (unsigned long long)block->size,
+                  block->maker == NOBODY ? 0 : s->actors[block->maker].number);
+          json_stack(out, &block->made_at);
+          json_place(out, "place", &block->made_at, NULL);
+          fprintf(out, "}");
+        }
         fprintf(out, "}");
       }
     }

@@ -186,30 +186,41 @@ static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
 
 // ---- calls ----
 
-static enum allocator allocator_at(watch_t *w, machine_t *m, uint32_t thread, uint64_t target) {
+// What kind of allocator the function at this address is. For a caller only whether it belongs to the inside of one.
+static uint32_t allocator_at(watch_t *w, machine_t *m, uint32_t thread, uint64_t pc, bool is_caller) {
   uint64_t program = mix((uint32_t)m->schedule.threads[thread].process, m->mapping_count);
-  uint32_t *known = map_put(&w->functions, mix(program, target));
+  uint32_t *known = map_put(&w->functions, mix(mix(program, pc), is_caller));
   if (!*known) {
     names_t now = {.files = w->files, .mappings = m->mappings, .mapping_count = m->mapping_count,
                    .threads = m->schedule.threads, .thread_count = m->schedule.thread_count};
-    frame_t f = name_code(&now, thread, m->mapping_count, target);
-    *known = (uint32_t)allocator_named(f.function) + 1;
+    frame_t f = name_code(&now, thread, m->mapping_count, pc);
+    *known = 1 + (is_caller ? (uint32_t)(f.source != OWN_SOURCE && allocator_part(f.function)) : (uint32_t)allocator_named(f.function));
     free_frame(&f);
   }
-  return (enum allocator)(*known - 1);
+  return *known - 1;
 }
 
-// The thread has just called the function at `target`.
+// The thread has just called the function at `target`. An allocator also calls itself, for example when a thread ends.
 static void note_allocator(watch_t *w, machine_t *m, uint32_t thread, uint64_t target) {
   tracked_t *t = &w->threads[thread];
   if (t->allocating) return;
-  enum allocator kind = allocator_at(w, m, thread, target);
-  if (kind == NO_ALLOCATOR) return;
+  enum allocator kind = (enum allocator)allocator_at(w, m, thread, target, false);
+  if (kind == NO_ALLOCATOR || (t->count && allocator_at(w, m, thread, t->calls[t->count - 1].back - 1, true))) return;
   const uint64_t *a = &m->cpu.x[10];
   t->allocating = t->count;
+  t->allocating_since = w->entry_count;
   t->allocation = (allocation_t){.kind = kind, .arg = {a[0], a[1], a[2]}, .at = {.pc = target, .age = t->age}};
   t->allocation.at.depth = watch_calls(t, t->allocation.at.back, NEAR_FRAMES);
   heap_call(&w->heap, &t->allocation, m->schedule.threads[thread].process, thread, take_order(w, m));
+}
+
+// calloc and realloc fill the block before they return it.
+static void adopt(watch_t *w, uint32_t thread, uint32_t block) {
+  const block_t *b = &w->heap.blocks[block];
+  for (uint64_t i = w->entry_count; i > first_entry(w) && i > w->threads[thread].allocating_since;) {
+    entry_t *e = &w->entries[--i % MOST_ENTRIES];
+    if (e->thread == thread && e->access.va >= b->start && e->access.va - b->start < b->size) e->block = block;
+  }
 }
 
 // A thread can have several stacks one after another, for signals or coroutines. This follows the present one.
@@ -244,6 +255,7 @@ static void watch_call(observer_t *o, machine_t *m, uint64_t target, uint64_t ba
     if (t->count < OUTER_DEPTH && t->outer_count < OUTER_CALLS && *seen != target) {
       *seen = target;
       t->outer[t->outer_count].target = target;
+      t->outer[t->outer_count].order = w->order;
       t->outer[t->outer_count].age = t->age;
       t->outer[t->outer_count++].depth = t->count;
     }
@@ -259,7 +271,8 @@ static void watch_call(observer_t *o, machine_t *m, uint64_t target, uint64_t ba
   if (t->count >= t->allocating) return;
   t->allocating = 0;
   const thread_t *self = &m->schedule.threads[thread];
-  heap_return(&w->heap, m, &t->allocation, m->cpu.x[10], self->process, thread, self->name, take_order(w, m));
+  uint32_t block = heap_return(&w->heap, m, &t->allocation, m->cpu.x[10], self->process, thread, self->name, take_order(w, m));
+  if (block != NO_BLOCK) adopt(w, thread, block);
 }
 
 // ---- running ----

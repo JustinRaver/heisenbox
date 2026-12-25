@@ -183,6 +183,24 @@ def memory_with_a_past(box):
 
 
 @test
+def another_block_at_the_same_address(box):
+    failure = box.search('first')['failure']
+    step = next(s for s in failure['steps'] if 'expected' in s)
+    expected = step['expected']
+    equal((step['memory'], step['points_to'], expected['value'] == step['value']), ('box', 'block A', True))
+    equal((expected['text'], expected['written_by'], expected['block']['allocated_by'], expected['block']['place']),
+          ('a run that passes reads the address of another block here', 2, 2, 'first.c:11 offer, in calloc'))
+    equal([(b['size'], b['allocated_by']) for b in failure['blocks']], [(16, 3)])
+
+
+@test
+def threads_that_have_not_begun(box):
+    for program in ('sleep', 'timeout'):
+        stop = next(s for s in box.search(program)['failure']['steps'] if s['step'] == 'stop')
+        assert re.fullmatch(r'is stopped for \d+ ms before it begins', stop['text']) and 'place' not in stop, stop
+
+
+@test
 def another_program(box):
     for how in ([], ['fork']):
         failure = box.search('launcher', '--add', box.folder / 'counter', arguments=[*how, '/box/counter'])['failure']

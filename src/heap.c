@@ -146,20 +146,21 @@ void heap_call(heap_t *h, allocation_t *a, int32_t process, uint32_t thread, uin
   if (a->kind == REALLOCATES || a->kind == REALLOCATES_ARRAY) a->block = find_live(h, process, a->arg[0]);
 }
 
-void heap_return(heap_t *h, machine_t *m, const allocation_t *a, uint64_t result, int32_t process, uint32_t thread, uint32_t name, uint64_t now) {
+uint32_t heap_return(heap_t *h, machine_t *m, const allocation_t *a, uint64_t result, int32_t process, uint32_t thread, uint32_t name, uint64_t now) {
   uint64_t size = a->arg[0], identity = mix(mix(name, a->at.pc), a->at.depth);
-  if (a->kind == FREES || a->kind == NO_ALLOCATOR) return;
+  if (a->kind == FREES || a->kind == NO_ALLOCATOR) return NO_BLOCK;
   if (a->kind == ALLOCATES_ARRAY) size = a->arg[0] * a->arg[1];
   if (a->kind == ALLOCATES_ALIGNED || a->kind == REALLOCATES) size = a->arg[1];
   if (a->kind == REALLOCATES_ARRAY) size = a->arg[1] * a->arg[2];
   if (a->kind == ALLOCATES_TO) {
     size = a->arg[2];
-    if (result || !cpu_peek(&m->cpu, m->cpu.satp, a->arg[0], &result, 8)) return;
+    if (result || !cpu_peek(&m->cpu, m->cpu.satp, a->arg[0], &result, 8)) return NO_BLOCK;
   }
   if (result || !size) set_free(h, a->block, a, thread, now);
-  if (!result || !size) return;
+  if (!result || !size) return NO_BLOCK;
   for (uint8_t i = 0; i < a->at.depth; i++) identity = mix(identity, a->at.back[i]);
   identity = mix(identity, ++*map_put(&h->made, identity));
-  // What is not followed any more must not pass for the block that was there before.
-  own(h, process, result, size, add_block(h, (block_t){.start = result, .size = size, .freed = NEVER, .identity = identity, .maker = thread, .made_at = a->at}));
+  uint32_t block = add_block(h, (block_t){.start = result, .size = size, .freed = NEVER, .identity = identity, .maker = thread, .made_at = a->at});
+  own(h, process, result, size, block);  // even NO_BLOCK: the memory must not pass for the block that was there before
+  return block;
 }

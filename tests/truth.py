@@ -85,6 +85,7 @@ class Program:
         self.writers = {}      # the number that is stored -> (role, line, place)
         self.allocations = {}  # size -> (role, line, slot)
         self.frees = collections.defaultdict(set)  # slot -> {(role, line)}
+        self.resizes = collections.defaultdict(set)  # the same for realloc, which also copies what was in the block
         self.pages = {}        # line -> (reads or writes, offset)
         self.takers = set()    # (role, line) that take the pages away
         self.ranges = {}       # function -> (first line, last line)
@@ -229,6 +230,7 @@ class Program:
         size = self.new_size(role, slot)
         line = self.put(f"      volatile unsigned *p = realloc((void *){slot}, {size});")
         self.frees[slot].add((role, line))
+        self.resizes[slot].add((role, line))
         self.put(f"      {slot} = p;")
         self.put("    }")
 
@@ -433,6 +435,9 @@ class Checker:
             self.claims["not decidable"] += 1
             return
         if not wrote:
+            if what == "old value" and not in_block and isinstance(place, tuple):
+                self.claims["not decidable"] += 1  # what a library has left on the stack
+                return
             return self.claim("value", False, f"{text}: nobody writes that")
         role, line, target = wrote
         if isinstance(place, tuple) and place[0] == "local":
@@ -444,7 +449,8 @@ class Checker:
             if len(order) == 2 and writer:
                 self.claim("process", order.index(self.threads[writer]["process"]) + 1 == (value >> 12 & 3), f"{text}: it belongs to the other process")
         if writer:
-            self.claim("writer", self.role(writer) == role and self.is_at(stack, role, line), f"{text}: role{role} writes that at line {line}")
+            copied = in_block and any(self.role(writer) == r and self.is_at(stack, r, line) for r, line in self.p.resizes[place[0]])
+            self.claim("writer", copied or (self.role(writer) == role and self.is_at(stack, role, line)), f"{text}: role{role} writes that at line {line}")
 
     def check_pointer(self, step, target, what):
         if step["memory"] not in self.p.slots or not target:
@@ -490,6 +496,9 @@ class Checker:
             e = step["expected"]
             self.check_value("expected value", step, e["value"], e["written_by"] or None, e["stack"])
             self.claim("difference", e["value"] != step["value"] or "points_to" in step, f"'{step['text']}' does not differ")
+            if "block" in e:
+                slot = (self.check_block(e["block"]) or (None, None, None))[2]
+                self.claim("pointer", slot in (None, step["memory"]) or step["memory"] not in self.p.slots, f"'{step['text']}' should point to a block of {slot}")
             if e["value"] == 0 and self.place_of(step) and not isinstance(self.place_of(step), tuple):
                 self.claim("nobody", not e["stack"], f"'{step['text']}' should read 0, which nobody writes")
 
@@ -503,7 +512,7 @@ class Checker:
         self.claims["programs that gave up"] += 1
         for s in steps:
             in_line = any(f["line"] == line and f["function"] in self.p.ranges for f in s["stack"])
-            if not in_line:  # it had no counterpart
+            if not in_line or "points_to" in s or "block" in s["expected"]:  # it had no counterpart, or the pointer to it was wrong
                 self.claims["another read shown"] += 1
                 continue
             self.claims["the decisive read shown"] += 1
@@ -511,15 +520,19 @@ class Checker:
             if not isinstance(self.place_of(s), tuple):
                 self.claim("expected", s["expected"]["value"] == expected, f"'{s['text']}' should be {s['expected']['value']}, but the program expects {expected}")
 
-    def check_blocks(self):
-        for b in self.f["blocks"]:
-            made = self.p.allocations.get(b["size"])
-            if not made:
-                continue
-            role, line, slot = made
+    def check_block(self, b):
+        made = self.p.allocations.get(b["size"])
+        if made and b["allocated_by"]:
+            role, line, _ = made
             self.claim("allocated", self.role(b["allocated_by"]) == role and self.is_at(b["stack"], role, line),
                        f"block of {b['size']} bytes at {b['place']} by {self.role(b['allocated_by'])}, not role{role} line {line}")
-            if "freed_by" in b:
+        return made
+
+    def check_blocks(self):
+        for b in self.f["blocks"]:
+            made = self.check_block(b)
+            if made and "freed_by" in b:
+                slot = made[2]
                 who = self.role(b["freed_by"])
                 self.claim("freed", any(r == who and self.is_at(b["freed_stack"], r, line) for r, line in self.p.frees[slot]),
                            f"block of {b['size']} bytes freed at {b['freed_place']} by {who}")
@@ -529,8 +542,8 @@ class Checker:
             m = re.search(r"SIG(?:SEGV|BUS): (?:its stack is full: )?it (reads|writes) (0x[0-9a-f]+|block [A-Z](?:\+\d+)?)(.*)", t.get("text", ""))
             if not m:
                 continue
-            place = next(f for f in t["stack"] if f["function"] in self.p.ranges)
-            kind, offset = self.p.pages.get(place["line"], (None, None))
+            place = next((f for f in t["stack"] if f["function"] in self.p.ranges), None)
+            kind, offset = self.p.pages.get(place["line"], (None, None)) if place else (None, None)
             if not kind:
                 continue
             self.claim("fault", m[1] == kind and m[2].startswith("0x") and int(m[2], 16) % 16384 % 4096 == offset % 4096, t["text"])

@@ -253,7 +253,7 @@ static step_t *tell(telling_t *t, uint64_t order, step_t step) {
 static bool after_free(const telling_t *t, const entry_t *e, const trace_t *stack) {
   if (e->block == NO_BLOCK || t->w->heap.blocks[e->block].freed >= e->order || e->by_allocator) return false;
   for (uint32_t i = 0; i < stack->count; i++)
-    if (allocator_part(stack->frame[i].function)) return false;
+    if (stack->frame[i].source != OWN_SOURCE && allocator_part(stack->frame[i].function)) return false;
   return true;
 }
 
@@ -323,6 +323,20 @@ static void tell_systems(telling_t *t, uint32_t thread, uint64_t from, uint64_t 
   if (after) tell_system(t, after);
 }
 
+// Before a variable on a stack exists, its memory serves for other things. What the owner overwrites there, before
+// anybody else has seen it, means nothing.
+static bool is_overwritten(const telling_t *t, const pause_t *p, uint64_t entry) {
+  const entry_t *e = entry_at(t->w, entry);
+  if (!writes(e) || !on_stack(t, e->thread, e->access.va)) return false;
+  for (uint64_t i = entry + 1; i < p->to; i++) {
+    const entry_t *next = entry_at(t->w, i);
+    if (!touches(next, p)) continue;
+    return next->thread == e->thread && writes(next) && next->access.va <= e->access.va &&
+           next->access.va + next->access.size >= e->access.va + e->access.size;
+  }
+  return false;
+}
+
 // Tells what everybody did to one piece of memory around a pause.
 static void tell_conflict(telling_t *t, const pause_t *p) {
   const watch_t *w = t->w;
@@ -334,13 +348,13 @@ static void tell_conflict(telling_t *t, const pause_t *p) {
   uint32_t total = 0, shown = 0;
   for (uint64_t i = p->from; i < p->to; i++) {
     const entry_t *e = entry_at(w, i);
-    if (e->thread == p->thread || !touches(e, p)) continue;
+    if (e->thread == p->thread || !touches(e, p) || is_overwritten(t, p, i)) continue;
     if (writes(e)) last_write = i;
     total++;
   }
   for (uint64_t i = p->from; i < p->to; i++) {
     const entry_t *e = entry_at(w, i);
-    if (e->thread == p->thread || !touches(e, p)) continue;
+    if (e->thread == p->thread || !touches(e, p) || is_overwritten(t, p, i)) continue;
     if (total <= 4 || i == last_write) {
       tell_access(t, e);
     } else if (!shown++) {
@@ -351,6 +365,23 @@ static void tell_conflict(telling_t *t, const pause_t *p) {
   }
 }
 
+static bool has_begun(const telling_t *t, uint32_t thread, uint64_t order, const trace_t *stack) {
+  for (uint32_t i = 0; i < stack->count; i++)
+    if (stack->frame[i].source == OWN_SOURCE) return true;
+  return t->story->actors[thread].began < order;
+}
+
+static void find_who_ran(const watch_t *w, uint64_t from, uint64_t to, uint32_t except, step_t *s) {
+  map_t seen = {0};
+  for (uint32_t i = 0; i < w->change_count && w->changes[i].order < to; i++) {
+    uint32_t thread = w->changes[i].choice.to;
+    if (w->changes[i].order < from || thread == except || (*map_put(&seen, thread + 1ull))++) continue;
+    if (s->ran_count < sizeof s->ran / sizeof *s->ran) s->ran[s->ran_count] = thread;
+    s->ran_count++;
+  }
+  free(seen.entries);
+}
+
 // Returns whether something that others did to memory explains why this pause matters.
 static bool tell_pause(telling_t *t, const change_t *stop, uint64_t end) {
   const watch_t *w = t->w;
@@ -359,9 +390,12 @@ static bool tell_pause(telling_t *t, const change_t *stop, uint64_t end) {
   pause_t p = {.thread = thread, .from = entry_after(w, stop->order), .to = entry_after(w, end), .before = NONE, .after = NONE};
   step_t *s = tell(t, stop->order, (step_t){.kind = STEP_STOP, .thread = thread, .why = why, .delay = stop->delay});
   if (s) s->stack = name_stack(t->n, thread, stop->age, stop->pc, stop->back, stop->depth);
-  if (end != NONE && w->threads[thread].resumed > end) tell(t, end, (step_t){.kind = STEP_GO, .thread = thread});
+  if (s) s->not_begun = !has_begun(t, thread, stop->order, &s->stack);
+  if (end != NONE && w->threads[thread].resumed > end && (s = tell(t, end, (step_t){.kind = STEP_GO, .thread = thread}))) find_who_ran(w, stop->order, end, thread, s);
   pause_t found, other;
-  if (find_conflict(&p, t, true, true, t->decisive, &found) == FOREIGN) return false;
+  int remote = find_conflict(&p, t, true, true, t->decisive, &found);
+  // What only libraries use for themselves explains nothing if it is known which memory made the program fail.
+  if (remote == FOREIGN || (t->decisive && remote >= LIBRARY_REMOTENESS && !touches(t->decisive, &found))) return false;
   tell_conflict(t, &found);
   // It has used the decisive memory only before the pause, or only after it. The other half may be somewhere else.
   bool only_before = found.after == NONE, only_after = found.before == NONE;
@@ -419,21 +453,21 @@ static uint64_t entry_key(const watch_t *w, const thread_t *threads, const entry
   return mix(mix(mix(threads[e->thread].name, e->access.pc), watch_place(w, e->block, e->access.va)), e->nth);
 }
 
-// Whether the two have read the same. A pointer to a heap block is the same if it is the same block, even if that has
-// another address in the other run.
+// Whether the two have read the same. A pointer to a heap block is the same if it is the same block: that can have
+// another address in the other run, and another block can have this address there.
 static bool same_value(const watch_t *w, const entry_t *a, const watch_t *v, const entry_t *b) {
-  if (a->access.old == b->access.old) return true;
-  if (a->old_target == NO_BLOCK || b->old_target == NO_BLOCK) return false;
+  if (a->old_target == NO_BLOCK || b->old_target == NO_BLOCK) return a->access.old == b->access.old;
   return watch_place(w, a->old_target, a->access.old) == watch_place(v, b->old_target, b->access.old);
 }
 
 static uint8_t byte_of(uint64_t value, const access_t *a, uint32_t at) { return (uint8_t)(value >> 8 * (at - (a->va & 7))); }
 
-// Who has written what `e` read: the last one that wrote the first byte in which it differs from `other`.
+// Who has written what `e` read: the last one that wrote the first byte in which it differs from `other`, if it does.
 // Null if nobody did, or if somebody else must have changed it since.
 static const entry_t *find_writer(const watch_t *w, uint64_t entry, uint64_t other) {
   const entry_t *e = entry_at(w, entry);
-  uint32_t at = (uint32_t)(e->access.va & 7) + (uint32_t)__builtin_ctzll(e->access.old ^ other) / 8;
+  uint64_t differs = e->access.old ^ other;
+  uint32_t at = (uint32_t)(e->access.va & 7) + (differs ? (uint32_t)__builtin_ctzll(differs) / 8 : 0);
   for (uint64_t i = entry; i-- > first_entry(w) && at < 8;) {
     const entry_t *writer = entry_at(w, i);
     if (writer->granule != e->granule || !writes(writer) || !(bytes_of(&writer->access) >> at & 1)) continue;
@@ -484,6 +518,12 @@ static bool tell_difference(telling_t *t, const watch_t *passing, const names_t 
   if (!s) return false;
   s->differs = true;
   s->expected = other->access.old;
+  if (other->old_target != NO_BLOCK) {
+    const block_t *b = &passing->heap.blocks[other->old_target];
+    s->expected_block = (piece_t){.size = b->size, .maker = index_of(n, passing_names->threads[b->maker].name), .freer = NOBODY};
+    s->expected_block.made_at = name_stack(passing_names, b->maker, b->made_at.age, b->made_at.pc, b->made_at.back, b->made_at.depth);
+    s->expected_offset = s->expected - b->start;
+  }
   s->writer = NOBODY;
   if (other_writer) {
     s->writer = index_of(n, passing_names->threads[other_writer->thread].name);
@@ -519,6 +559,7 @@ static bool is_departure(const departures_t *d, const change_t *c) {
 static bool name_actor(actor_t *a, const names_t *n, uint32_t thread, const watch_t *w) {
   const tracked_t *t = &w->threads[thread];
   uint32_t depth = UINT32_MAX;
+  a->began = 0;
   for (uint32_t i = 0; i < t->outer_count; i++) {
     if (t->outer[i].depth >= depth) continue;
     frame_t f = name_code(n, thread, t->outer[i].age, t->outer[i].target);
@@ -530,6 +571,7 @@ static bool name_actor(actor_t *a, const names_t *n, uint32_t thread, const watc
     if (f.function && f.source == OWN_SOURCE) {
       snprintf(a->name, sizeof a->name, "%s", f.function);
       depth = t->outer[i].depth;
+      a->began = t->outer[i].order;
     }
     free_frame(&f);
   }
@@ -592,14 +634,13 @@ static void introduce(story_t *story, machine_t *m, const names_t *n, const watc
     a->in_system = w->threads[i].in_system;
     uint8_t depth = watch_calls(&w->threads[i], back, MAX_FRAMES);
     a->stack = name_stack(n, i, w->threads[i].age, w->threads[i].pc, back, depth);
-    if (i == n->older) {
-      snprintf(a->name, sizeof a->name, "main");
-    } else if (!name_actor(a, n, i, w)) {
+    if (!name_actor(a, n, i, w)) {
       uint32_t there = index_of(passing_names, t->name);
-      if (there == NOBODY || !name_actor(a, passing_names, there, passing))
-        snprintf(a->name, sizeof a->name, "%s", w->threads[i].comm);
+      if (there == NOBODY || !name_actor(a, passing_names, there, passing)) snprintf(a->name, sizeof a->name, "%s", w->threads[i].comm);
+      else a->began = NEVER;
       if (!a->name[0]) cpu_read_physical(&m->cpu, t->comm, a->name, 16);  // it never ran
     }
+    if (i == n->older) snprintf(a->name, sizeof a->name, "main");
   }
 }
 
@@ -628,6 +669,10 @@ static void tell_departures(telling_t *t, const departures_t *departures, bool d
     }
     if (!tell_pause(t, &w->changes[stop], end)) tell_systems(t, w->changes[stop].choice.dull, w->changes[stop].order, end, differs);
     tell_late_writer(t, &w->changes[stop]);
+  }
+  for (uint32_t i = 1; i < t->story->step_count; i++) {
+    step_t *s = &t->story->steps[i];
+    s->says_who_ran = s->kind == STEP_GO && s[-1].kind == STEP_STOP && s[-1].thread == s->thread;
   }
 }
 
@@ -706,7 +751,7 @@ story_t *explain(box_t *b, const departures_t *departures) {
 
 void story_free(story_t *s) {
   for (uint32_t i = 0; i < s->step_count; i++)
-    free_trace(&s->steps[i].stack), free_trace(&s->steps[i].writer_stack), free_script(&s->steps[i].script);
+    free_trace(&s->steps[i].stack), free_trace(&s->steps[i].writer_stack), free_trace(&s->steps[i].expected_block.made_at), free_script(&s->steps[i].script);
   for (uint32_t i = 0; i < s->actor_count; i++) free_trace(&s->actors[i].stack), free_script(&s->actors[i].script);
   for (uint32_t i = 0; i < s->piece_count; i++) free_trace(&s->pieces[i].made_at), free_trace(&s->pieces[i].freed_at);
   free(s->steps), free(s->actors), free(s->output.data), free(s);

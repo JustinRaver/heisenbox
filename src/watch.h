@@ -29,14 +29,15 @@ typedef struct {
   bool has_ended;
   char comm[17];
   struct {
-    uint64_t target;
+    uint64_t target, order;
     uint32_t depth, age;
-  } outer[OUTER_CALLS];    // the functions it called close to the start of its stack
+  } outer[OUTER_CALLS];    // the functions it called close to the start of its stack, and when first
   uint32_t outer_count;
   uint64_t outer_seen[64];
   uint64_t calling;        // number of its system call in the list, plus one, while it lasts
   uint64_t resumed;        // when it last came back from the kernel
   uint32_t allocating;     // how many calls deep malloc or a relative was called, 0 if it is not running
+  uint64_t allocating_since;  // the number of entries at that time
   allocation_t allocation;
   uint64_t stack_low, stack_high;
   struct {
@@ -99,7 +100,7 @@ struct watch {
   bool second;
   const map_t *also;       // instructions to write down even if their memory is not shared
   files_t *files;          // the programs so far. Those of the run are added.
-  map_t functions;         // what kind of allocator the function at an address is, plus one
+  map_t functions;         // what allocator_at() knows already, plus one
   heap_t heap;
   tracked_t *threads;
   uint64_t order;
