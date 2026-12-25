@@ -53,9 +53,9 @@ def table(files):
         if found:
             numbers = sorted(r['schedule'] + 1 for r in found)
             spread = '' if numbers[0] == numbers[-1] else f' ({numbers[0]:,} to {numbers[-1]:,})'
-            decisions = sorted({r['switches'] for r in found})
+            decisions = sorted(r['switches'] for r in found)
             cells = (f'{statistics.median(numbers):,.0f}{spread} | {statistics.median(r["seconds_to_failure"] for r in found):.1f} s | '
-                     + ' or '.join(map(str, decisions)))
+                     + (f'{decisions[0]} to {decisions[-1]}' if decisions[0] < decisions[-1] else str(decisions[0])))
         print(f'| {name} | {len(found)} of {len(some)} | {cells} |')
 
 

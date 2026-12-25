@@ -56,6 +56,18 @@ all that is in the box, also the variables of `--env`, so look at that before yo
 
 The programs are not changed, and nothing in them tells heisenbox where to look.
 
+| Program | Found | Schedules until then, median | Time, median | Decisions |
+|---|---:|---:|---:|---:|
+| SQLite 3.51.2, WAL-reset bug | 20 of 20 | 2,865 (501 to 19,041) | 15.5 s | 2 to 5 |
+| SQLite 3.51.3, the bug is fixed | 0 of 20 | none in 100,000 | 595 s |  |
+| PostgreSQL 18, two sign-ups | 20 of 20 | 13 (5 to 43) | 23.8 s | 1 to 11 |
+| Python 3.14, connection pool | 19 of 20 | 2,169 (740 to 9,937) | 106.0 s | 3 to 17 |
+| Go, two withdrawals | 20 of 20 | 490 (213 to 1,114) | 1.0 s | 1 |
+| Rust, two withdrawals | 20 of 20 | 216 (207 to 222) | 0.3 s | 1 |
+
+Each row stands for 20 searches with different seeds and at most 10,000 runs (SQLite: 100,000), on a computer with four
+Arm cores.
+
 SQLite's developers could [not reproduce the WAL-reset bug](https://www.sqlite.org/wal.html#walresetbug) without a
 special hook in the code; Phil Eaton later found
 [a way without one](https://theconsensus.dev/p/2026/08/23/another-look-at-sqlite-wal-reset.html). heisenbox needs only a
@@ -183,6 +195,26 @@ tools and coding agents ([docs/JSON.md](docs/JSON.md)). `heisenbox --help` lists
   every sentence is right.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains each part.
+
+## How well it searches
+
+[SCTBench](https://github.com/mc-imperial/sctbench) is a collection of small programs with known concurrency bugs, with
+which researchers compare such searches. This is what heisenbox finds with 20 seeds and at most 10,000 runs of each
+program:
+
+| Search | Fail with every seed | Fail with at least one | All trials |
+|---|---:|---:|---:|
+| `guided` | 47 of 51 | 49 | 958 of 1,020 |
+| `pct` | 41 of 51 | 46 | 872 of 1,020 |
+| `random` | 39 of 51 | 45 | 837 of 1,020 |
+
+`pct` ([Burckhardt et al.](docs/DESIGN.md#literature)) and `random` are simpler searches on the same machine. The
+hardest program is SafeStack, which none of the searches in [two](https://www.doc.ic.ac.uk/~afd/papers/2016/TOPC.pdf)
+[comparisons](https://www.comp.nus.edu.sg/~gregory/papers/asplos24.pdf) found. With up to a million runs, `guided` finds
+it with 19 of 20 seeds.
+
+The guided search was tuned with the same programs, but with other seeds. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) says
+how, and has the numbers of every program next to those that others have published.
 
 ## Limits
 
