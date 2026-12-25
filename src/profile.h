@@ -1,5 +1,6 @@
 // Finds the instructions with which threads touch memory that they share. Those are the points
-// where a switch between threads can make a difference.
+// where a switch between threads can make a difference. What the kernel does to memory for a system call
+// counts for the instruction that makes the call, and a call that takes memory away for a write to all of it.
 #ifndef HEISENBOX_PROFILE_H
 #define HEISENBOX_PROFILE_H
 

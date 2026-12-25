@@ -24,6 +24,8 @@ typedef struct {
 // Directories that a path needs are made if they are missing.
 void archive_add(archive_t *a, const char *path, file_info_t info, const void *data, size_t size);
 bool archive_add_tar(archive_t *a, const char *data, size_t size);
+
+// If `host` is a symbolic link, what it leads to is added. Links in directories stay links.
 bool archive_add_host_path(archive_t *a, const char *host, const char *guest);
 void archive_finish(archive_t *a);
 

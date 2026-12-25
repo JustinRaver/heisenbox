@@ -8,20 +8,29 @@ enum { STREAM = 0x4801, START = 0x4802, EXIT = 0x4803 };
 enum { RUN_TEST = 0, SEND_FILE = 1 };
 enum { NOT_STARTED = 0x10000 };
 
-#define MOST 1024
-static char config[1 << 16], *arg[MOST + 1], *env[MOST + 1], *dir = "/", *setup, *user;
-static int args, envs, box;
+#define MOST 16384  // check_settings() in src/main.c knows these limits
+static char config[1 << 22], *arg[MOST + 1], *env[MOST + 1], *dir = "/", *setup, *user;
+static int args, envs, box, *not_started;  // the last one lies in memory that children share
 
 static void wait_forever(void) {
   for (;;) syscall(__NR_ppoll, 0, 0, 0, 0, 0);
 }
 
-static void die(const char *what) {
+static void complain(const char *what) {
   write(2, "heisenbox: ", 11);
   write(2, what, strlen(what));
   write(2, "\n", 1);
+}
+
+static void give_up(void) {
   ioctl(box, EXIT, NOT_STARTED);
   wait_forever();
+}
+
+static void child_fails(const char *what) {
+  complain(what);
+  *not_started = 1;
+  exit(1);
 }
 
 static void make_mount(const char *type, const char *to, const char *options) {
@@ -108,9 +117,9 @@ static void become_user(void) {
     if (!end) break;
     line = end + 1;
   }
-  if (!found) die("this user does not exist in the image");
+  if (!found) child_fails("this user does not exist in the image");
   syscall(__NR_setgroups, 1, &gid);
-  if (syscall(__NR_setgid, gid) || syscall(__NR_setuid, uid)) die("cannot change to this user");
+  if (syscall(__NR_setgid, gid) || syscall(__NR_setuid, uid)) child_fails("cannot change to this user");
 }
 
 static int run(char **command) {
@@ -118,7 +127,7 @@ static int run(char **command) {
   if (pid == 0) {
     setsid();
     become_user();
-    if (chdir(dir)) die("the working directory does not exist");
+    if (chdir(dir)) child_fails("the working directory does not exist");
     char *path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     for (int i = 0; i < envs; i++)
       if (!strncmp(env[i], "PATH=", 5)) path = env[i] + 5;
@@ -135,11 +144,12 @@ static int run(char **command) {
       }
       path += len + (end != NULL);
     }
-    die(errno == ENOENT ? "the program, or the loader or shell it needs, does not exist in the box"
-                        : "the program cannot be executed; is it built for riscv64?");
+    child_fails(errno == ENOENT  ? "the program, or the loader or shell it needs, does not exist in the box"
+                : errno == E2BIG ? "Linux does not take so many arguments and variables"
+                                 : "the program cannot be executed; is it built for riscv64?");
   }
-  while ((got = waitpid(-1, &status, 0)) != pid)
-    if (got < 0) die("lost the program");
+  while ((got = waitpid(-1, &status, 0)) != pid && got >= 0) {}
+  if (*not_started || got < 0) give_up();
   return status;
 }
 
@@ -159,9 +169,13 @@ int main(void) {
   prepare_system();
   open_streams();
   read_config();
+  not_started = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (setup) {
     char *shell[] = {"/bin/sh", "-ec", setup, NULL};
-    if (run(shell)) die("the setup command failed");
+    if (run(shell)) {
+      complain("the setup command failed");
+      give_up();
+    }
   }
   if (ioctl(box, START, 0) == SEND_FILE) send_file();
   else ioctl(box, EXIT, run(arg));

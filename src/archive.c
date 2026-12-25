@@ -93,19 +93,26 @@ static uint64_t tar_number(const char *field, size_t len) {
   return v;
 }
 
+// Reads the digits at the beginning and returns how many there are. Numbers that are too large become the largest one.
+static size_t decimal(const char *text, size_t size, uint64_t *value) {
+  size_t i = 0;
+  for (*value = 0; i < size && text[i] >= '0' && text[i] <= '9'; i++)
+    *value = *value > (UINT64_MAX - 9) / 10 ? UINT64_MAX : *value * 10 + (uint64_t)(text[i] - '0');
+  return i;
+}
+
 // Records of a "pax" header look like "27 path=some/very/long/name\n".
 static void read_pax(const char *data, size_t size, char **path, char **link, uint64_t *length, bool *has_length) {
-  for (size_t at = 0; at < size;) {
-    char *end;
-    size_t len = strtoul(data + at, &end, 10);
-    const char *stop = data + at + len, *equals = memchr(end, '=', (size_t)(data + size - end));
-    if (!len || at + len > size || *end != ' ' || !equals || equals >= stop) return;
-    const char *key = end + 1, *value = equals + 1;
-    size_t key_len = (size_t)(equals - key), value_len = (size_t)(stop - 1 - value);
+  for (uint64_t at = 0, len; at < size; at += len) {
+    size_t digits = decimal(data + at, size - at, &len);
+    if (!digits || len > size - at || len < digits + 3 || data[at + digits] != ' ') return;
+    const char *key = data + at + digits + 1, *newline = data + at + len - 1, *equals = memchr(key, '=', (size_t)(newline - key));
+    if (!equals) return;
+    const char *value = equals + 1;
+    size_t key_len = (size_t)(equals - key), value_len = (size_t)(newline - value);
     if (key_len == 4 && !memcmp(key, "path", 4)) free(*path), *path = copy_text(value, value_len);
     if (key_len == 8 && !memcmp(key, "linkpath", 8)) free(*link), *link = copy_text(value, value_len);
-    if (key_len == 4 && !memcmp(key, "size", 4)) *length = strtoull(value, NULL, 10), *has_length = true;
-    at += len;
+    if (key_len == 4 && !memcmp(key, "size", 4)) *has_length = decimal(value, value_len, length) > 0;
   }
 }
 
@@ -114,8 +121,29 @@ static uint64_t link_hash(const char *path) {
   return path_hash(path, strlen(path));
 }
 
+// The regular files of a tar, for the hard links to them.
+typedef struct {
+  struct {
+    const char *data;
+    size_t size;
+  } *list;
+  uint32_t count, cap;
+  map_t by_path;
+} contents_t;
+
+static void remember(contents_t *c, const char *path, const char *data, size_t size) {
+  if (c->count == c->cap) {
+    c->cap = c->cap ? c->cap * 2 : 256;
+    c->list = realloc(c->list, c->cap * sizeof *c->list);
+    if (!c->list) abort();
+  }
+  c->list[c->count].data = data;
+  c->list[c->count].size = size;
+  *map_put(&c->by_path, link_hash(path)) = ++c->count;
+}
+
 bool archive_add_tar(archive_t *a, const char *data, size_t size) {
-  map_t files = {0};  // where the header of each regular file is, in blocks, for hard links
+  contents_t files = {0};
   char *path = NULL, *link = NULL;
   uint64_t length = 0;
   bool has_length = false, ok = true;
@@ -166,15 +194,15 @@ bool archive_add_tar(archive_t *a, const char *data, size_t size) {
       const char *name = path;
       while (name[0] == '.' && name[1] == '/') name += 2;
       if (type == '1') {  // a hard link becomes a copy
-        uint32_t *block = map_get(&files, link_hash(link));
-        if (block) {
-          const char *original = data + (size_t)*block * BLOCK;
+        const uint32_t *original = map_get(&files.by_path, link_hash(link));
+        if (original) {
           info.mode |= S_IFREG;
-          archive_add(a, name, info, original + BLOCK, tar_number(original + 124, 12));
+          archive_add(a, name, info, files.list[*original - 1].data, files.list[*original - 1].size);
+          remember(&files, name, files.list[*original - 1].data, files.list[*original - 1].size);
         }
       } else if (type == '0' || type == 0) {
         info.mode |= S_IFREG;
-        *map_put(&files, link_hash(name)) = (uint32_t)(at / BLOCK);
+        remember(&files, name, body, length);
         archive_add(a, name, info, body, length);
       } else if (type == '2') {
         info.mode |= S_IFLNK;
@@ -193,11 +221,13 @@ bool archive_add_tar(archive_t *a, const char *data, size_t size) {
     at = next;
   }
   free(path), free(link);
-  free(files.entries);
+  free(files.list), free(files.by_path.entries);
   return ok;
 }
 
 // ---- files of the host ----
+
+static bool add_path(archive_t *a, const char *host, const char *guest, bool follow);
 
 static int by_name(const struct dirent **a, const struct dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
 
@@ -211,7 +241,7 @@ static bool add_directory(archive_t *a, const char *host, const char *guest) {
       char from[4096], to[4096];
       snprintf(from, sizeof from, "%s/%s", host, name);
       snprintf(to, sizeof to, "%s/%s", guest, name);
-      ok &= archive_add_host_path(a, from, to);
+      ok &= add_path(a, from, to, false);
     }
     free(list[i]);
   }
@@ -219,9 +249,9 @@ static bool add_directory(archive_t *a, const char *host, const char *guest) {
   return ok;
 }
 
-bool archive_add_host_path(archive_t *a, const char *host, const char *guest) {
+static bool add_path(archive_t *a, const char *host, const char *guest, bool follow) {
   struct stat st;
-  if (lstat(host, &st)) return false;
+  if (follow ? stat(host, &st) : lstat(host, &st)) return false;
   file_info_t info = {.mode = st.st_mode & (S_IFMT | 07777)};  // everything belongs to root in there
 #ifdef __wasm__
   info.mode |= 0755;  // a browser knows no permissions
@@ -245,3 +275,5 @@ bool archive_add_host_path(archive_t *a, const char *host, const char *guest) {
   free(body.data);
   return ok;
 }
+
+bool archive_add_host_path(archive_t *a, const char *host, const char *guest) { return add_path(a, host, guest, true); }

@@ -13,11 +13,14 @@ static uint64_t *pte_at(const cpu_t *c, uint64_t pa) {
   return pa_in_ram(c, pa, 8) ? (uint64_t *)(c->ram + (pa - RAM_BASE)) : NULL;
 }
 
-// Walks the page table. On success stores the physical address of the byte and the entry.
-static uint64_t *walk(const cpu_t *c, uint64_t satp, uint64_t va, uint64_t *pa) {
+// Walks the page table and returns the entry of the page, null if there is none. `span` tells how
+// much memory the last entry on the way stands for.
+static uint64_t *walk(const cpu_t *c, uint64_t satp, uint64_t va, uint64_t *pa, uint64_t *span) {
+  *span = PAGE_SIZE << 18;
   if ((int64_t)(va << 25) >> 25 != (int64_t)va) return NULL;
   uint64_t table = (satp & 0xfffffffffffull) << 12;
   for (int level = 2; level >= 0; level--) {
+    *span = PAGE_SIZE << (9 * level);
     uint64_t *pte = pte_at(c, table + ((va >> (12 + 9 * level)) & 511) * 8);
     if (!pte) return NULL;
     uint64_t e = *pte;
@@ -27,9 +30,8 @@ static uint64_t *walk(const cpu_t *c, uint64_t satp, uint64_t va, uint64_t *pa) 
       table = base;
       continue;
     }
-    uint64_t span = PAGE_SIZE << (9 * level);
-    if (base & (span - 1)) return NULL;
-    *pa = base | (va & (span - 1));
+    if (base & (*span - 1)) return NULL;
+    *pa = base | (va & (*span - 1));
     return pte;
   }
   return NULL;
@@ -64,7 +66,7 @@ bool mmu_translate(cpu_t *c, uint64_t va, enum access acc, uint64_t *pa) {
     *pa = va;
     return true;
   }
-  uint64_t *pte = walk(c, c->satp, va, pa);
+  uint64_t span, *pte = walk(c, c->satp, va, pa, &span);
   if (!pte || !allowed(c, *pte, acc)) return fault(c, acc, true, va);
   uint64_t want = acc == ACC_WRITE ? PTE_A | PTE_D : PTE_A;
   if ((*pte & want) != want) {
@@ -79,7 +81,14 @@ bool cpu_translate_quiet(cpu_t *c, uint64_t satp, uint64_t va, uint64_t *pa) {
     *pa = va;
     return true;
   }
-  return walk(c, satp, va, pa) != NULL;
+  uint64_t span;
+  return walk(c, satp, va, pa, &span) != NULL;
+}
+
+uint64_t cpu_find_mapped(cpu_t *c, uint64_t satp, uint64_t va, uint64_t end, uint64_t *pa) {
+  for (uint64_t span; va < end; va = (va | (span - 1)) + 1)
+    if (walk(c, satp, va, pa, &span)) return va;
+  return end;
 }
 
 bool cpu_peek(cpu_t *c, uint64_t satp, uint64_t va, void *out, size_t len) {

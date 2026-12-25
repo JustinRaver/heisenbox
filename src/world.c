@@ -1,5 +1,6 @@
 #include "world.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,12 +34,16 @@ static void add_departure(world_t *w, departure_t d) {
   w->departures.list[w->departures.count++] = d;
 }
 
-bool world_load(world_t *w, const char *path) {
+const char *world_load(world_t *w, const char *path) {
   text_t all = {0};
   *w = (world_t){0};
-  if (!read_whole_file(path, &all) || all.len < strlen(FIRST_LINE) || memcmp(all.data, FIRST_LINE, strlen(FIRST_LINE))) {
+  if (!read_whole_file(path, &all)) {
     free(all.data);
-    return false;
+    return strerror(errno);
+  }
+  if (all.len < strlen(FIRST_LINE) || memcmp(all.data, FIRST_LINE, strlen(FIRST_LINE))) {
+    free(all.data);
+    return "this is not a failure saved by heisenbox";
   }
   bool ok = false;
   for (char *line = all.data + strlen(FIRST_LINE), *end; (end = strchr(line, '\n')); line = end + 1) {
@@ -67,5 +72,6 @@ bool world_load(world_t *w, const char *path) {
     }
   }
   free(all.data);
-  return ok && w->command && w->memory;
+  ok &= w->command && w->memory >= LEAST_MEMORY && w->memory <= MOST_MEMORY && w->memory % PAGE_SIZE == 0;
+  return ok ? NULL : "the file is damaged, or another version of heisenbox has saved it";
 }

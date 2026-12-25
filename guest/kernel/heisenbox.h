@@ -8,6 +8,7 @@
 
 #include <linux/types.h>
 
+struct page;
 struct task_struct;
 struct vm_area_struct;
 
@@ -31,5 +32,7 @@ void heisenbox_exec(void);
 void heisenbox_exit(struct task_struct *p, long code);
 void heisenbox_mmap(struct vm_area_struct *vma);
 void heisenbox_timer(s64 ns);
+void heisenbox_free(struct page *page, unsigned int order);
+void heisenbox_copy(struct page *from, struct page *to);
 
 #endif

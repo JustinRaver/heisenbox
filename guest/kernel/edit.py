@@ -106,6 +106,21 @@ static struct sched_entity *heisenbox_pick(struct cfs_rq *cfs_rq)
     ("fs/exec.c", "\tperf_event_exec();\n", "\tperf_event_exec();\n\theisenbox_exec();\n"),
     ("mm/vma.c", '#include "vma.h"\n', '#include <linux/heisenbox.h>\n\n#include "vma.h"\n'),
     ("mm/vma.c", "\tvm_flags_t vm_flags = vma->vm_flags;\n\n\tperf_event_mmap(vma);\n", "\tvm_flags_t vm_flags = vma->vm_flags;\n\n\tperf_event_mmap(vma);\n\theisenbox_mmap(vma);\n"),
+    # Memory that has only been read so far gets a page of its own at once, not one that all share.
+    ("include/linux/mm.h", "#define mm_forbids_zeropage(X)\t(0)\n", "#define mm_forbids_zeropage(X)\t(1)\n"),
+    ("mm/memory.c", "#include <linux/kernel_stat.h>\n", "#include <linux/heisenbox.h>\n#include <linux/kernel_stat.h>\n"),
+    ("mm/memory.c", """\
+		if (old_folio) {
+			/*
+			 * Only after switching the pte to the new page may
+""", """\
+		if (old_folio) {
+			heisenbox_copy(vmf->page, &new_folio->page);
+			/*
+			 * Only after switching the pte to the new page may
+"""),
+    ("mm/page_alloc.c", "#include <linux/highmem.h>\n", "#include <linux/heisenbox.h>\n#include <linux/highmem.h>\n"),
+    ("mm/page_alloc.c", "\ttrace_mm_page_free(page, order);\n\tkmsan_free_page(page, order);\n", "\ttrace_mm_page_free(page, order);\n\theisenbox_free(page, order);\n\tkmsan_free_page(page, order);\n"),
     ("kernel/time/hrtimer.c", "#include <linux/hrtimer.h>\n", "#include <linux/heisenbox.h>\n#include <linux/hrtimer.h>\n"),
     ("kernel/time/hrtimer.c", """\
 	if (__hrtimer_start_range_ns(timer, tim, delta_ns, mode, base))

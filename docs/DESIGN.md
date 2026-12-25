@@ -40,8 +40,9 @@ arm64 and on Linux for x86-64. The tests compare these hashes.
 The interpreter is a chain of tail calls: each decoded instruction holds the address of its
 handler, and each handler jumps to the next one (`musttail`, `preserve_none`). Decoded code is
 kept by physical page and thrown away when the page is written. A second copy of the
-interpreter, compiled from the same file, reports every memory access and call of user code; it
-runs only when something has to be observed.
+interpreter, compiled from the same file, reports every memory access and call of the program, and
+what the kernel reads and writes in the program's memory; it runs only when something has to be
+observed.
 
 Before the test starts, `machine_snapshot` remembers the machine. A run ends with a restore,
 which copies back only the pages that were written. Workers are forked processes that share
@@ -54,7 +55,8 @@ processes, futexes, signals, pipes, sockets, epoll and shared memory as they kno
 `guest/kernel/edit.py` lists all the edits. The important one is in the scheduler: instead of
 picking the next task it hands the list of runnable tasks to the machine and gets an answer
 back. Other hooks tell the machine about new threads, about programs and libraries that are
-mapped (to give names to addresses later), and about the timers that threads start.
+mapped (to give names to addresses later), about the timers that threads start, and about pages of
+memory that the kernel takes back or copies.
 
 The hooks only report. A program cannot tell them from an ordinary kernel, except by the clock.
 
@@ -85,6 +87,11 @@ A program executes millions of instructions, and between most of them a switch c
 of memory with who touched them; the second one finds the instructions that touch memory which
 several threads use and one of them changes. These instructions, and all system calls, are the
 *points* at which a thread may be stopped.
+
+The kernel works for the threads as well. What it reads and writes during a system call counts for
+the instruction that makes the call, so `read()` into a buffer is a write to it. `munmap`, and
+`mprotect` or `madvise` where they take something away, count as writes to all of the memory: that is
+how a large block that is freed too early gets found.
 
 It also finds *pairs*: two instructions with which different threads touched the same memory one
 after the other. A pair is *open* if the threads held no common lock, because then the other
@@ -118,6 +125,14 @@ result, down to the number of the schedule, does not depend on the number of wor
 `--search pct` and `--search random` switch the learning off. They use the same points and exist
 for comparison.
 
+## What it means to hang
+
+If every thread waits and no timer is set, that is a deadlock, and there is nothing to argue about.
+But a program can also run on without an end, and a schedule with many switches can make a correct
+program slow. So a rule that makes switches ends after four times the work of a normal run, and
+then the plain default order gets the same amount of work once more, and some reserve. What does not
+come to an end even then does not suffer from the schedule. It hangs.
+
 ## The shortest schedule
 
 A failing schedule may have hundreds of departures. `src/shrink.c` looks for the shortest list
@@ -138,11 +153,36 @@ instructions and not in seconds, so the result is the same on every computer.
 system call, every change of threads, and the calls to `malloc` and `free`. It does the same with
 a run that passes. `src/explain.c` then chooses what to tell:
 
+- the last value that the failing thread read and would not have read in the run that passes, who
+  wrote it, and who writes the other one there,
 - where a thread was stopped, and what it did to the same memory just before and after,
 - what the others did to that memory meanwhile, or which system calls they made,
-- the last value that the failing thread read and would not have read in the run that passes, and
-  who wrote it there,
-- whether the memory had already been freed, by whom, and where it had been allocated.
+- whether the memory had already been freed, by whom, and where it had been allocated,
+- if a signal ended the program, what it did to which memory, and who had taken that away,
+- if another process failed first, how.
+
+### Every sentence has to be true
+
+A wrong explanation costs more time than none. These are the places where a simple approach tells
+something false:
+
+- **The same place in the other run.** Two reads are compared only if the same thread executes the
+  same instruction for the same memory, and for the same number of times. Blocks on the heap can
+  have other addresses in another run, so a block is known by the thread that allocated it, by the
+  path to that place, and by how many this thread had allocated there before.
+- **Who wrote it.** That is asked for each byte, because neighbouring fields share a word. If the last
+  known writer has written something else, then nobody is named.
+- **Memory gets used again.** A page that the kernel has taken back starts a new life, and what
+  happened to it before does not count any more. The same is true for a stack after its thread, and
+  for a block on the heap after `free`.
+- **Names depend on the moment.** After `exec` the same address means something else. So every name
+  is looked up for the thread and for the moment when it used the address.
+
+`tests/truth.py` checks this with random programs. Each statement in them that writes stores a
+number that no other statement stores. So every value tells which thread wrote it, on which line and
+to which variable, and each sentence of a story can be compared with the program.
+
+### Names
 
 Names of functions, variables and source lines come from the symbol table and from DWARF 2 to 5
 in the files that the program has mapped (`src/symbols.c`, `src/inlines.c`), including functions
@@ -152,11 +192,24 @@ encoded names of C++ and Rust (`src/demangle.c`). These readers treat the files 
 Most accesses happen inside of libraries. The story names the line of the program that led there,
 followed by the library function: `main.c:31 replace, in free`.
 
+A program in Python has two answers to the question where a thread is. `src/python.c` finds the
+interpreter's own frames in the memory of the machine, with the help of the table of offsets that
+Python publishes for debuggers, and the story names lines of Python. That works for releases
+3.13 to 3.15 with the global lock.
+
 ## The file
 
 `heisenbox test` writes a `.world` file: the files of the box, the points, the departures and the
 hash of the guest system. `heisenbox replay` runs it again. It works on any computer that has the
 same version of heisenbox.
+
+## In the browser
+
+heisenbox is C without dependencies, so it also runs as WebAssembly (`web/`). The page boots the
+same Linux, compiles what is in the editor with a compiler that runs in the box, too, and looks for a
+schedule in a background thread. It finds the same failures with the same numbers: a `.world` file
+from the page is identical to one from the command line, byte for byte. The interpreter needs the
+tail calls of WebAssembly 3 and is about half as fast there.
 
 ## How this is tested
 
@@ -170,6 +223,7 @@ same version of heisenbox.
   The state of the whole machine must be the same,
 - the symbol readers with 68,000 damaged files,
 - small programs with known faults, whose whole story is checked,
+- the stories of random programs that know the truth about themselves (see above),
 - the final states of all these failures, which must be the same on all three platforms.
 
 Another job builds everything with AddressSanitizer and UndefinedBehaviorSanitizer.
@@ -184,6 +238,8 @@ Another job builds everything with AddressSanitizer and UndefinedBehaviorSanitiz
   have a race.
 - **No outside world.** There is no network and no disk, only files in memory and the loopback
   interface. What a test needs has to be in the box.
+- **Signal handlers.** A signal arrives where its thread stands at that time. heisenbox does not
+  look for places where a handler disturbs the thread that it interrupts.
 - **Speed.** A run takes many times longer than on the real processor. Tests should be small: a
   few threads and a few operations. That is what most races need anyway.
 - **Languages with their own scheduler.** For Go, heisenbox decides which operating system thread

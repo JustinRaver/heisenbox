@@ -31,17 +31,21 @@ typedef struct {
   uint64_t pc, va;
   uint64_t value, old;    // after and before; the same for a read
   uint8_t size, kind;
+  bool has_sign;          // a read that takes the highest bit for the sign
+  bool by_kernel;         // the kernel does it for the program. Then `pc` means nothing.
 } access_t;
 
-// Sees what user code does while the machine runs in traced mode. Any part may be null.
+// Sees what programs do while the machine runs in traced mode. Any part may be null.
 typedef struct observer observer_t;
 struct observer {
   void (*access)(observer_t *o, machine_t *m, const access_t *a);
+  void (*fault)(observer_t *o, machine_t *m);    // user code cannot go on, see trap_cause and trap_value
   void (*syscall)(observer_t *o, machine_t *m, uint64_t pc);
   void (*resumed)(observer_t *o, machine_t *m);  // the kernel goes back to user code
   // back is 0 for a return, and the target itself if the last call goes on to there.
   void (*call)(observer_t *o, machine_t *m, uint64_t target, uint64_t back);
   void (*choice)(observer_t *o, machine_t *m, const choice_t *choice);
+  void (*event)(observer_t *o, machine_t *m, const uint64_t *arg);  // see enum event
 };
 
 // A file in the memory of some process: with code, or shared with others.
@@ -84,6 +88,10 @@ typedef struct {
   uint64_t seed;
 } machine_config_t;
 
+#define LEAST_MEMORY (128ull << 20)
+#define MOST_MEMORY (64ull << 30)
+
+// `ram_size` lies between these two and is a multiple of PAGE_SIZE.
 machine_t *machine_create(uint64_t ram_size);
 bool machine_boot(machine_t *m, const machine_config_t *config);
 
@@ -104,6 +112,7 @@ static inline uint64_t machine_time(const machine_t *m) { return m->cpu.icount +
 // Called by the processor and the scheduler.
 void machine_sbi_call(machine_t *m);
 void machine_user_access(cpu_t *c, const access_t *a);
+void machine_user_fault(cpu_t *c);
 void machine_user_call(cpu_t *c, uint64_t target, uint64_t back);
 void machine_user_syscall(cpu_t *c, uint64_t pc);
 void machine_user_resumed(cpu_t *c);

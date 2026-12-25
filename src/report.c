@@ -10,8 +10,9 @@ static const char *signal_name(int number) {
   static const char *const names[] = {
       [1] = "SIGHUP", [2] = "SIGINT", [3] = "SIGQUIT", [4] = "SIGILL", [5] = "SIGTRAP", [6] = "SIGABRT",
       [7] = "SIGBUS", [8] = "SIGFPE", [9] = "SIGKILL", [10] = "SIGUSR1", [11] = "SIGSEGV", [12] = "SIGUSR2",
-      [13] = "SIGPIPE", [14] = "SIGALRM", [15] = "SIGTERM"};
-  return number > 0 && number <= 15 ? names[number] : "a signal";
+      [13] = "SIGPIPE", [14] = "SIGALRM", [15] = "SIGTERM", [16] = "SIGSTKFLT", [24] = "SIGXCPU", [25] = "SIGXFSZ",
+      [26] = "SIGVTALRM", [27] = "SIGPROF", [29] = "SIGIO", [30] = "SIGPWR", [31] = "SIGSYS"};
+  return number > 0 && number < (int)(sizeof names / sizeof *names) && names[number] ? names[number] : "a real-time signal";
 }
 
 // The guest kernel itself has something to do every few seconds, so its clock goes on.
@@ -37,15 +38,17 @@ static const char *base_name(const char *path) {
 }
 
 // The library function that the user's own code has called, without the underscores that
-// libraries put before their internal names.
+// libraries put before their internal names. The way of a library into the kernel is no such function:
+// then it is the system call.
 static const char *library_function(const trace_t *t) {
-  if (!t->own) return NULL;
+  if (!t->own) return t->system;
   const char *name = t->frame[t->own - 1].function;
   while (name && *name == '_') name++;
-  return name;
+  if (name && !strncmp(name, "libc_", 5)) name += 5;
+  return name && (!strncmp(name, "syscall", 7) || !strncmp(name, "internal_syscall", 16)) ? t->system : name;
 }
 
-static void place_text(const trace_t *t, char *out, size_t size) {
+static void place_text(const trace_t *t, const char *known, char *out, size_t size) {
   if (!t->count) {
     snprintf(out, size, "?");
     return;
@@ -56,24 +59,29 @@ static void place_text(const trace_t *t, char *out, size_t size) {
   if (own->function && at < size) at += (size_t)snprintf(out + at, size - at, "%s%s", at ? " " : "", own->function);
   if (!at) at += (size_t)snprintf(out, size, "%s+0x%llx", base_name(own->object), (unsigned long long)own->offset);
   const char *called = library_function(t);
-  if (called && at < size) snprintf(out + at, size - at, ", in %s", called);
+  if (called && at < size && !(known && !strcmp(called, known))) snprintf(out + at, size - at, ", in %s", called);
 }
 
 static void script_text(const script_t *s, char *out, size_t size) {
   snprintf(out, size, "%s:%d %s", base_name(s->file), s->line, s->function);
 }
 
-static void value_text(uint64_t v, uint8_t size, const char *target, char *out, size_t room) {
-  int64_t s = size == 8 ? (int64_t)v : size == 4 ? (int32_t)v : size == 2 ? (int16_t)v : (int8_t)v;
+// Four and eight bytes are rather a number with a sign than without one, for the instructions that read them
+// are the same. For one and two bytes the instruction tells.
+static void value_text(uint64_t v, const step_t *step, const char *target, char *out, size_t room) {
+  int64_t s = (int64_t)v;
+  if (step->size == 4) s = (int32_t)v;
+  if (step->size == 2 && step->has_sign) s = (int16_t)v;
+  if (step->size == 1 && step->has_sign) s = (int8_t)v;
   if (*target) snprintf(out, room, "0x%llx <%s>", (unsigned long long)v, target);
   else if (s >= -9999999 && s <= 99999999) snprintf(out, room, "%lld", (long long)s);
-  else snprintf(out, room, "0x%llx", (unsigned long long)(size == 8 ? v : v & 0xffffffff));
+  else snprintf(out, room, "0x%llx", (unsigned long long)v);
 }
 
 static void access_text(const step_t *s, char *out, size_t size) {
   char value[120], old[120];
-  value_text(s->value, s->size, s->target, value, sizeof value);
-  value_text(s->old, s->size, s->old_target, old, sizeof old);
+  value_text(s->value, s, s->target, value, sizeof value);
+  value_text(s->old, s, s->old_target, old, sizeof old);
   const char *late = s->after_free ? ", which is freed already" : "";
   if (s->access == ACCESS_READ || s->access == ACCESS_ATOMIC_READ) snprintf(out, size, "reads %s = %s%s", s->memory, value, late);
   else snprintf(out, size, "writes %s = %s (was %s)%s", s->memory, value, old, late);
@@ -93,6 +101,8 @@ static void stop_text(const step_t *s, char *out, size_t size) {
   if (s->delay) {
     delay_text(s->delay, delay, sizeof delay);
     snprintf(out, size, "is stopped for %s before", delay);
+  } else if (!s->stack.count) {
+    snprintf(out, size, "could begin now, but is left waiting");
   } else {
     snprintf(out, size, "%s", words[s->why]);
   }
@@ -108,11 +118,11 @@ static void step_text(const step_t *s, char *out, size_t size) {
   }
 }
 
-static bool has_place(const step_t *s) { return s->kind != STEP_GO && s->kind != STEP_SKIPPED; }
+static bool has_place(const step_t *s) { return s->stack.count > 0; }
 
 static void step_place(const step_t *s, char *out, size_t size) {
   if (s->script.function) script_text(&s->script, out, size);
-  else place_text(&s->stack, out, size);
+  else place_text(&s->stack, s->kind == STEP_SYSCALL ? s->stack.system : NULL, out, size);
 }
 
 // ---- for people ----
@@ -170,7 +180,7 @@ static void put_place(layout_t *l, const story_t *s, const step_t *step) {
 
 static void expected_text(const step_t *step, char *out, size_t size) {
   char value[32];
-  value_text(step->expected, step->size, "", value, sizeof value);
+  value_text(step->expected, step, "", value, sizeof value);
   snprintf(out, size, "a run that passes reads %s here", value);
 }
 
@@ -179,9 +189,10 @@ static void put_difference(layout_t *l, const story_t *s, const step_t *step) {
   expected_text(step, text, sizeof text);
   snprintf(line, sizeof line, "  %s", text);
   put(l, s, step->thread, bold(l->color), line);
-  if (step->writer == NOBODY) return;
-  place_text(&step->writer_stack, place, sizeof place);
-  snprintf(line, sizeof line, "    written by thread %u at %s", s->actors[step->writer].number, place);
+  if (!step->writer_stack.count) return;
+  place_text(&step->writer_stack, NULL, place, sizeof place);
+  if (step->writer == NOBODY) snprintf(line, sizeof line, "    written by a thread that does not exist here, at %s", place);
+  else snprintf(line, sizeof line, "    written by thread %u at %s", s->actors[step->writer].number, place);
   put(l, s, step->thread, dim(l->color), line);
 }
 
@@ -220,11 +231,11 @@ static void print_pieces(const story_t *s, FILE *out) {
   char place[256];
   for (uint32_t i = 0; i < s->piece_count; i++) {
     const piece_t *p = &s->pieces[i];
-    place_text(&p->made_at, place, sizeof place);
+    place_text(&p->made_at, NULL, place, sizeof place);
     fprintf(out, "%s  block %c: %llu bytes, allocated by thread %u at %s\n", i ? "" : "\n", 'A' + (int)i, (unsigned long long)p->size,
             s->actors[p->maker].number, place);
     if (p->freer == NOBODY) continue;
-    place_text(&p->freed_at, place, sizeof place);
+    place_text(&p->freed_at, NULL, place, sizeof place);
     fprintf(out, "           freed by thread %u at %s\n", s->actors[p->freer].number, place);
   }
 }
@@ -232,11 +243,11 @@ static void print_pieces(const story_t *s, FILE *out) {
 static void print_stack(const trace_t *t, uint32_t from, FILE *out, const char *indent) {
   uint32_t most = t->count;
   // How a library came to main() or to the function of a thread helps nobody.
-  while (most > t->own + 1 && (!t->frame[most - 1].file || t->frame[most - 1].library)) most--;
+  while (most > t->own + 1 && t->frame[most - 1].source != OWN_SOURCE) most--;
   for (uint32_t i = from; i < most; i++) {
     const frame_t *f = &t->frame[i];
     fprintf(out, "%s%s", indent, f->function ? f->function : "?");
-    if (f->file) fprintf(out, "  %s:%d", f->library ? base_name(f->file) : f->file, f->line);
+    if (f->file) fprintf(out, "  %s:%d", f->source == OWN_SOURCE ? f->file : base_name(f->file), f->line);
     else fprintf(out, "  %s+0x%llx", base_name(f->object), (unsigned long long)f->offset);
     fprintf(out, "\n");
   }
@@ -252,10 +263,10 @@ static uint32_t actor_number(const story_t *s, uint32_t number) {
 // Returns false if there is nothing to say.
 static bool end_text(const story_t *s, uint32_t i, char *out, size_t size) {
   const actor_t *a = &s->actors[i];
-  char how[80];
-  if (i == s->culprit) {
-    if (s->outcome.exit_code & 0x7f) snprintf(out, size, "is killed by %s", signal_name((int)(s->outcome.exit_code & 0x7f)));
-    else snprintf(out, size, "ends the program with %s", outcome_text(&s->outcome, how, sizeof how));
+  if (i == s->culprit || i == s->origin) {
+    int signal = (int)(a->end_code & 0x7f);
+    if (signal) snprintf(out, size, "is killed by %s%s%s", signal_name(signal), *a->fault ? ": " : "", a->fault);
+    else snprintf(out, size, "ends %s with exit code %d", i == s->culprit ? "the program" : "its process", (int)(a->end_code >> 8 & 0xff));
     return true;
   }
   if (s->culprit != NOBODY || s->outcome.reason == STOP_EXIT || !a->alive) return false;
@@ -268,13 +279,19 @@ static bool end_text(const story_t *s, uint32_t i, char *out, size_t size) {
   return true;
 }
 
+static void print_failure(const story_t *s, uint32_t i, FILE *out, bool color) {
+  char name[160], text[300];
+  const trace_t *stack = &s->actors[i].stack;
+  end_text(s, i, text, sizeof text);
+  fprintf(out, "  %s%s %s%s\n", red(color), actor_text(s, i, name, sizeof name), text, plain(color));
+  if (stack->count && stack->frame[stack->own].file) print_stack(stack, 0, out, "    ");
+}
+
 static void print_end(const story_t *s, FILE *out, bool color) {
-  char name[160], text[160];
+  char name[160], text[300];
+  if (s->origin != NOBODY) print_failure(s, s->origin, out, color);
   if (s->culprit != NOBODY) {
-    end_text(s, s->culprit, text, sizeof text);
-    fprintf(out, "  %s%s %s%s\n", red(color), actor_text(s, s->culprit, name, sizeof name), text, plain(color));
-    const trace_t *stack = &s->actors[s->culprit].stack;
-    if (stack->count && stack->frame[stack->own].file) print_stack(stack, 0, out, "    ");
+    print_failure(s, s->culprit, out, color);
   } else if (s->outcome.reason != STOP_EXIT) {
     const char *state = s->outcome.reason == STOP_LIMIT ? "When it was stopped:"
                         : everyone_waits(&s->outcome)   ? "Every thread waits:"
@@ -282,7 +299,7 @@ static void print_end(const story_t *s, FILE *out, bool color) {
     fprintf(out, "  %s%s%s\n", red(color), state, plain(color));
     for (uint32_t number = 1; number <= s->actor_count; number++) {
       uint32_t i = actor_number(s, number);
-      if (i == NOBODY || !end_text(s, i, text, sizeof text)) continue;
+      if (i == NOBODY || i == s->origin || !end_text(s, i, text, sizeof text)) continue;
       const actor_t *a = &s->actors[i];
       fprintf(out, "  %s %s\n", actor_text(s, i, name, sizeof name), text);
       if (a->script.function) {
@@ -295,46 +312,68 @@ static void print_end(const story_t *s, FILE *out, bool color) {
   }
 }
 
+static void print_output(const text_t *output, FILE *out) {
+  enum { MOST_LINES = 12, LONGEST_LINE = 400 };
+  size_t from = output->len, lines = 0;
+  for (; from > 0; from--)
+    if (output->data[from - 1] == '\n' && from < output->len && ++lines == MOST_LINES) break;
+  if (from) fprintf(out, "    ...\n");
+  while (from < output->len) {
+    const char *line = output->data + from, *end = memchr(line, '\n', output->len - from);
+    size_t length = end ? (size_t)(end - line) : output->len - from, shown = length < LONGEST_LINE ? length : LONGEST_LINE;
+    while (shown < length && shown > 0 && (line[shown] & 0xc0) == 0x80) shown--;  // no half characters
+    fprintf(out, "    ");
+    for (size_t i = 0; i < shown; i++) fputc(line[i] ? line[i] : ' ', out);
+    fprintf(out, "%s\n", shown < length ? "..." : "");
+    from += length + 1;
+  }
+}
+
 void story_print(const story_t *s, FILE *out, int width, bool color) {
   print_steps(s, out, width, color);
   print_pieces(s, out);
   if (s->step_count) fprintf(out, "\n");
   print_end(s, out, color);
-  if (!s->output[0]) return;
+  if (!s->output.len) return;
   fprintf(out, "\n  %sOutput of this run%s\n", dim(color), plain(color));
-  const char *tail = s->output;
-  size_t len = strlen(tail), lines = 0;
-  for (size_t i = len; i-- > 0 && lines < 13;)
-    if (tail[i] == '\n' && ++lines == 13) tail += i + 1;
-  if (tail != s->output) fprintf(out, "    ...\n");
-  while (*tail) {
-    const char *end = strchr(tail, '\n');
-    fprintf(out, "    %.*s\n", (int)(end ? end - tail : (long)strlen(tail)), tail);
-    tail = end ? end + 1 : tail + strlen(tail);
-  }
+  print_output(&s->output, out);
 }
 
 // ---- for programs ----
 
-void json_string(FILE *out, const char *text) {
-  if (!text) {
-    fprintf(out, "null");
-    return;
-  }
+// The length of the UTF-8 character at the beginning, or 0 if it is none.
+static size_t character_length(const unsigned char *p, size_t left) {
+  size_t length = *p < 0x80 ? 1 : *p >= 0xc2 && *p < 0xe0 ? 2 : (*p & 0xf0) == 0xe0 ? 3 : *p >= 0xf0 && *p < 0xf5 ? 4 : 0;
+  if (length > left) return 0;
+  for (size_t i = 1; i < length; i++)
+    if ((p[i] & 0xc0) != 0x80) return 0;
+  if ((*p == 0xe0 && p[1] < 0xa0) || (*p == 0xed && p[1] >= 0xa0) || (*p == 0xf0 && p[1] < 0x90) || (*p == 0xf4 && p[1] >= 0x90)) return 0;
+  return length;
+}
+
+static void json_text(FILE *out, const char *text, size_t size) {
   fputc('"', out);
-  for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-    if (*p == '"' || *p == '\\') fprintf(out, "\\%c", *p);
+  for (size_t at = 0, length; at < size; at += length ? length : 1) {
+    const unsigned char *p = (const unsigned char *)text + at;
+    length = character_length(p, size - at);
+    if (!length) fprintf(out, "\\ufffd");
+    else if (*p == '"' || *p == '\\') fprintf(out, "\\%c", *p);
     else if (*p == '\n') fprintf(out, "\\n");
     else if (*p < 0x20 || *p == 0x7f) fprintf(out, "\\u%04x", *p);
-    else fputc(*p, out);
+    else fwrite(p, 1, length, out);
   }
   fputc('"', out);
+}
+
+void json_string(FILE *out, const char *text) {
+  if (text) json_text(out, text, strlen(text));
+  else fprintf(out, "null");
 }
 
 static void json_place(FILE *out, const char *key, const trace_t *t, const script_t *script) {
   char place[256];
   if (script && script->function) script_text(script, place, sizeof place);
-  else place_text(t, place, sizeof place);
+  else place_text(t, NULL, place, sizeof place);
   fprintf(out, ",\"%s\":", key);
   json_string(out, place);
 }
@@ -388,7 +427,7 @@ void story_print_json(const story_t *s, FILE *out) {
     if (end_text(s, i, text, sizeof text)) {
       fprintf(out, ",\"text\":");
       json_string(out, text);
-      json_place(out, "place", &a->stack, &a->script);
+      if (a->stack.count) json_place(out, "place", &a->stack, &a->script);
     }
     if (s->scripted) json_script(out, &a->script);
     fprintf(out, "}");
@@ -408,6 +447,7 @@ void story_print_json(const story_t *s, FILE *out) {
       json_string(out, t->memory);
       fprintf(out, ",\"address\":%llu,\"size\":%u,\"value\":%llu,\"old\":%llu,\"after_free\":%s", (unsigned long long)t->address, t->size,
               (unsigned long long)t->value, (unsigned long long)t->old, t->after_free ? "true" : "false");
+      if (t->by_kernel) fprintf(out, ",\"by_kernel\":true");
       if (*t->target) fprintf(out, ",\"points_to\":"), json_string(out, t->target);
       if (*t->old_target) fprintf(out, ",\"old_pointed_to\":"), json_string(out, t->old_target);
       if (t->differs) {
@@ -417,7 +457,7 @@ void story_print_json(const story_t *s, FILE *out) {
         expected_text(t, text, sizeof text);
         fprintf(out, ",\"text\":");
         json_string(out, text);
-        if (t->writer != NOBODY) json_place(out, "place", &t->writer_stack, NULL);
+        if (t->writer_stack.count) json_place(out, "place", &t->writer_stack, NULL);
         fprintf(out, "}");
       }
     }
@@ -443,6 +483,6 @@ void story_print_json(const story_t *s, FILE *out) {
     fprintf(out, "}");
   }
   fprintf(out, "],\"output\":");
-  json_string(out, s->output);
+  json_text(out, s->output.len ? s->output.data : "", s->output.len);
   fprintf(out, ",\"state\":\"%016llx\"}", (unsigned long long)s->state);
 }

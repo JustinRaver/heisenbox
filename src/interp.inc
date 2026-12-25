@@ -35,21 +35,32 @@
     __VA_ARGS__                             \
   }
 
+// What user code does with memory, and what the kernel does with the memory of a program: before
+// that it always sets SUM.
+#define IS_TRACED(va) (TRACED && (c->prv == PRV_U || (c->sum && !((va) >> 38))))
+
 #if TRACED
-#define TRACE_ACCESS_AT(at, va, size, kind, value, old)                                  \
-  do {                                                                                   \
-    if (c->prv == PRV_U)                                                                 \
-      machine_user_access(c, &(access_t){at, va, value, old, (uint8_t)(size), (kind)});  \
+#define ONLY_BYTES(size, v) ((v) & ~0ull >> (64 - 8 * (size)))
+#define TRACE_ACCESS_AT(pc, va, size, kind, value, old, has_sign)                                     \
+  do {                                                                                                \
+    if (IS_TRACED(va))                                                                                \
+      machine_user_access(c, &(access_t){pc, va, ONLY_BYTES(size, value), ONLY_BYTES(size, old),      \
+                                         (uint8_t)(size), (kind), has_sign, c->prv != PRV_U});        \
   } while (0)
-#define TRACE_ACCESS(va, size, kind, value, old) TRACE_ACCESS_AT(PC(), va, size, kind, value, old)
+#define TRACE_ACCESS(va, size, kind, value, old) TRACE_ACCESS_AT(PC(), va, size, kind, value, old, false)
 #define TRACE_CALL(target, back) \
   do {                           \
     if (c->prv == PRV_U) machine_user_call(c, target, back); \
   } while (0)
+#define TRACE_FAULT()                               \
+  do {                                              \
+    if (c->prv == PRV_U) machine_user_fault(c);     \
+  } while (0)
 #else
-#define TRACE_ACCESS_AT(at, va, size, kind, value, old) (void)0
+#define TRACE_ACCESS_AT(pc, va, size, kind, value, old, has_sign) (void)0
 #define TRACE_ACCESS(va, size, kind, value, old) (void)0
 #define TRACE_CALL(target, back) (void)0
+#define TRACE_FAULT() (void)0
 #endif
 
 static handler_t FN(decode), FN(page_end), FN(trap), FN(jump);
@@ -69,6 +80,7 @@ H(jump) {
     op = enter(c, c->pc);
     if (likely(op != NULL)) DISPATCH();
     if (!mmu_fetch(c, c->pc, FN(decode), FN(page_end))) {
+      TRACE_FAULT();
       cpu_take_trap(c, c->trap_cause, c->trap_value);
       n--;
     }
@@ -83,6 +95,7 @@ H(page_end) {
 // The current instruction raised the exception in trap_cause and trap_value.
 H(trap) {
   c->pc = PC();
+  TRACE_FAULT();
   cpu_take_trap(c, c->trap_cause, c->trap_value);
   n--;
   GO(jump);
@@ -201,7 +214,7 @@ H(load_slow) {
   unsigned size = 1u << (op->aux & 3);
   uint64_t v, va = X(op->rs1) + (uint64_t)(int64_t)op->imm;
   if (!mmu_read(c, va, size, &v)) GO(trap);
-  TRACE_ACCESS(va, size, ACCESS_READ, v, v);
+  TRACE_ACCESS_AT(PC(), va, size, ACCESS_READ, v, v, !(op->aux & (MEM_UNSIGNED | MEM_FP)));
   if (op->aux & MEM_FP) {
     c->f[op->rd] = size == 4 ? v | 0xffffffff00000000ull : v;
   } else {
@@ -224,7 +237,7 @@ H(store_slow) {
   unsigned size = 1u << (op->aux & 3);
   uint64_t va = X(op->rs1) + (uint64_t)(int64_t)op->imm;
   uint64_t v = op->aux & MEM_FP ? c->f[op->rs2] : X(op->rs2), old = 0;
-  if (TRACED && c->prv == PRV_U) cpu_peek(c, c->satp, va, &old, size);
+  if (IS_TRACED(va)) cpu_peek(c, c->satp, va, &old, size);
   if (!mmu_write(c, va, size, v)) GO(trap);
   TRACE_ACCESS(va, size, ACCESS_WRITE, v, old);
   if (unlikely(c->reenter || c->m->stop_now)) {
@@ -296,7 +309,7 @@ H(atomic) {
     if (ok) {
       // Both halves count as one instruction, the first one. A thread that is stopped between
       // them has to begin again, which is the same as being stopped before.
-      TRACE_ACCESS_AT((c->lr_pc ^ PC()) & PAGE_MASK ? PC() : c->lr_pc, va, size, ACCESS_ATOMIC, b, old);
+      TRACE_ACCESS_AT((c->lr_pc ^ PC()) & PAGE_MASK ? PC() : c->lr_pc, va, size, ACCESS_ATOMIC, b, old, false);
       if (size == 8) *(uint64_t *)p = b;
       else *(uint32_t *)p = (uint32_t)b;
     }
@@ -708,9 +721,12 @@ void FN(cpu_run)(cpu_t *c, uint64_t budget) {
 #undef ALU_RI
 #undef SEXT32
 #undef BRANCH
+#undef IS_TRACED
+#undef ONLY_BYTES
 #undef TRACE_ACCESS
 #undef TRACE_ACCESS_AT
 #undef TRACE_CALL
+#undef TRACE_FAULT
 #undef LOAD
 #undef STORE
 #undef NEED_FP

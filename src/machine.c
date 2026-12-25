@@ -92,8 +92,18 @@ static const char *guest_bytes(machine_t *m, uint64_t pa, uint64_t len) {
   return pa_in_ram(&m->cpu, pa, len) ? (const char *)m->cpu.ram + (pa - RAM_BASE) : NULL;
 }
 
+// A program that never stops writing must not take all memory of this computer.
+static void keep_output(text_t *t, const char *data, size_t len) {
+  static const char note[] = "\n(the rest of the output is not kept)\n";
+  enum { MOST_OUTPUT = 16 << 20 };
+  if (t->len > MOST_OUTPUT) return;
+  bool fits = len <= MOST_OUTPUT - t->len;
+  text_append(t, data, fits ? len : MOST_OUTPUT - t->len);
+  if (!fits) text_append(t, note, sizeof note - 1);
+}
+
 static void console(machine_t *m, const char *data, size_t len) {
-  text_append(&m->text[TEXT_CONSOLE], data, len);
+  keep_output(&m->text[TEXT_CONSOLE], data, len);
   if (m->echo_fd >= 0 && write(m->echo_fd, data, len) < 0) m->echo_fd = -1;
 }
 
@@ -137,7 +147,8 @@ static int64_t sbi_heisenbox(machine_t *m, uint64_t function, const uint64_t *a,
     case CALL_OUTPUT: {
       const char *data = guest_bytes(m, a[1], a[2]);
       if (!data) return SBI_BAD_PARAMETER;
-      text_append(&m->text[a[0] == 3 ? TEXT_FILE : TEXT_OUTPUT], data, a[2]);
+      if (a[0] == 3) text_append(&m->text[TEXT_FILE], data, a[2]);
+      else keep_output(&m->text[TEXT_OUTPUT], data, a[2]);
       return SBI_OK;
     }
     case CALL_INPUT: {
@@ -259,6 +270,7 @@ machine_t *machine_create(uint64_t ram_size) {
 bool machine_boot(machine_t *m, const machine_config_t *config) {
   cpu_t *c = &m->cpu;
   uint64_t kernel_at = 2 << 20, initrd_at = 64 << 20, tree_size = 1 << 16, tree_at = c->ram_size - tree_size;
+  if (c->ram_size < initrd_at + tree_size) return false;
   if (kernel_at + config->kernel_size > initrd_at || initrd_at + config->initrd_size > tree_at) return false;
   memcpy(c->ram + kernel_at, config->kernel, config->kernel_size);
   if (config->initrd_size) memcpy(c->ram + initrd_at, config->initrd, config->initrd_size);
@@ -315,6 +327,11 @@ void machine_restore(machine_t *m, const snapshot_t *s) {
 void machine_user_access(cpu_t *c, const access_t *a) {
   observer_t *o = c->m->observer;
   if (o->access) o->access(o, c->m, a);
+}
+
+void machine_user_fault(cpu_t *c) {
+  observer_t *o = c->m->observer;
+  if (o->fault) o->fault(o, c->m);
 }
 
 void machine_user_call(cpu_t *c, uint64_t target, uint64_t back) {

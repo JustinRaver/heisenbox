@@ -6,7 +6,7 @@
 --state writes the hash of the machine at the end of each failure to a file, so that
 different computers can be compared.
 """
-import concurrent.futures, io, json, os, pathlib, subprocess, sys, tarfile, tempfile
+import concurrent.futures, io, json, os, pathlib, re, subprocess, sys, tarfile, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 HEISENBOX = HERE.parent / 'heisenbox'
@@ -35,8 +35,8 @@ class Box:
         assert result.returncode in (2, 3), f'{arguments}: {result}'
         assert result.stderr.startswith('heisenbox: ') and because in result.stderr, f'{arguments}: {result.stderr}'
 
-    def search(self, program, *options, expect=1):
-        result = self.call('test', '--json', *options, self.folder / program)
+    def search(self, program, *options, arguments=(), expect=1):
+        result = self.call('test', '--json', *options, self.folder / program, *arguments)
         assert result.returncode == expect, f'exit code {result.returncode}: {result.stderr}{result.stdout[:500]}'
         return json.loads(result.stdout)
 
@@ -54,6 +54,14 @@ def places(failure, kind):
             own = [f for f in step['stack'] if f['file']]
             found.append((step['thread'], f'{own[0]["file"].rsplit("/", 1)[-1]}:{own[0]["line"]}' if own else None))
     return found
+
+
+def decisive(failure):
+    """The value that the thread which failed has read, and what a run that passes reads there."""
+    steps = [s for s in failure['steps'] if 'expected' in s]
+    equal(len(steps), 1)
+    read, passing = steps[0], steps[0]['expected']
+    return (read['thread'], read['memory'], read['value']), (passing['value'], passing['written_by'], passing.get('place'))
 
 
 def equal(actual, expected):
@@ -141,6 +149,71 @@ def two_processes(box):
 
 
 @test
+def one_instruction_for_many_variables(box):
+    failure = box.search('getter')['failure']
+    equal(decisive(failure), ((1, 'items', 1), (2, 3, 'getter.c:11 count')))
+    equal({s['memory'] for s in failure['steps'] if s['step'] == 'access'}, {'items'})
+
+
+@test
+def neighbouring_fields(box):
+    failure = box.search('fields')['failure']
+    equal(decisive(failure), ((4, 's', 0), (42, 2, 'fields.c:8 put_data')))
+    equal([(s['thread'], s['text'], 'place' in s) for s in failure['steps'] if s['step'] == 'stop'], [(2, 'could begin now, but is left waiting', False)])
+
+
+@test
+def memory_that_the_kernel_writes(box):
+    failure = box.search('receive')['failure']
+    equal(decisive(failure), ((3, 'record', 0), (7, 2, 'receive.c:10 receive, in read')))
+    failure = box.search('receive', arguments=['torn'])['failure']
+    steps = [(s['thread'], s['access'], s['memory'], s['value'], s.get('by_kernel', False)) for s in failure['steps'] if s['step'] == 'access']
+    equal(steps, [(3, 'read', 'record', 0, False), (2, 'write', 'record', 7 << 32 | 7, True), (2, 'write', 'record', 8 << 32 | 8, True),
+                  (3, 'read', 'record+4', 8, False)])
+
+
+@test
+def memory_with_a_past(box):
+    failure = box.search('stacks')['failure']
+    names = {(s['thread'], re.sub('0x[0-9a-f]+', 'ADDRESS', s['memory'])) for s in failure['steps'] if s['step'] == 'access'}
+    equal(names, {(3, 'ADDRESS on its own stack'), (4, 'ADDRESS on the stack of thread 3'), (5, 'ADDRESS on the stack of thread 3')})
+    equal(failure['blocks'], [])
+    failure = box.search('pages')['failure']
+    equal({s.get('memory', s.get('call')) for s in failure['steps'] if s['step'] not in ('stop', 'continue')}, {'counter'})
+
+
+@test
+def another_program(box):
+    for how in ([], ['fork']):
+        failure = box.search('launcher', '--add', box.folder / 'counter', arguments=[*how, '/box/counter'])['failure']
+        steps = [(s['memory'], s['place'].split(':')[0]) for s in failure['steps'] if s['step'] == 'access']
+        equal(set(steps), {('balance', 'counter.c')})
+        equal([t['text'] for t in failure['threads'] if 'text' in t],
+              ['ends the program with exit code 1'] + ['ends its process with exit code 1'] * len(how))
+
+
+@test
+def order_of_processes(box):
+    failure = box.search('children')['failure']
+    stops = [s for s in failure['steps'] if s['step'] == 'stop']
+    equal([(s['thread'], s['text'], 'place' in s) for s in stops], [(2, 'could begin now, but is left waiting', False)])
+    calls = [(s['thread'], s['call'].split('(')[0]) for s in failure['steps'] if s['step'] == 'system-call']
+    equal([c for c in calls if c[1] == 'write'], [(3, 'write'), (2, 'write')])
+
+
+@test
+def memory_that_is_taken_away(box):
+    failure = box.search('unmapped')['failure']
+    equal(failure['outcome'], 'killed by SIGSEGV')
+    equal([(t['thread'], t['text']) for t in failure['threads'] if 'text' in t], [(2, 'is killed by SIGSEGV: it reads block A+4000, which is freed already')])
+    equal([(b['size'], b['allocated_by'], b['freed_by']) for b in failure['blocks']], [(1 << 20, 1, 3)])
+    equal([(s['thread'], s['place']) for s in failure['steps'] if s.get('call', '').startswith('munmap')], [(3, 'unmapped.c:22 finish, in free')])
+    failure = box.search('unmapped', arguments=['protect'])['failure']
+    ends = [re.sub('0x[0-9a-f]+', 'ADDRESS', t['text']) for t in failure['threads'] if 'text' in t]
+    equal(ends, ['is killed by SIGSEGV: it writes ADDRESS, where that is not allowed'])
+
+
+@test
 def correct_program(box):
     found = box.search('queue', '--schedules', 3000, expect=0)
     equal((found['found'], found['schedules']), (False, 3000))
@@ -171,9 +244,14 @@ def replay_repeats_the_failure(box):
 def damaged_worlds(box):
     box.search('counter')
     good = (box.folder / 'counter.world').read_bytes()
-    for name, bad in {'empty': b'', 'cut': good[:len(good) // 2], 'other': b'#!/bin/sh\n' + good, 'guest': good.replace(b'guest ', b'guest 1', 1)}.items():
+    worlds = {'empty': b'', 'cut': good[:len(good) // 2], 'other': b'#!/bin/sh\n' + good, 'guest': good.replace(b'guest ', b'guest 1', 1)}
+    for memory in (0, 4096, (1 << 28) + 1, 1 << 50, (1 << 64) - 4096):
+        worlds[f'memory {memory}'] = re.sub(rb'memory \d+', f'memory {memory}'.encode(), good, count=1)
+    for name, bad in worlds.items():
         (box.folder / f'{name}.world').write_bytes(bad)
         box.refuses('replay', f'{name}.world')
+    box.refuses('replay', 'missing.world', because='missing.world: No such file')
+    assert str(box.folder).encode() not in good.split(b'\nfiles ')[0], 'the folder is in the file'
 
 
 @test
@@ -205,6 +283,26 @@ def how_a_program_ends(box):
     equal(box.call('run', show, 'exit', 7).returncode, 7)
     equal(box.call('run', show, 'raise', 9).returncode, 137)
     equal(box.call('run', '--timeout', 5, show, 'wait').returncode, 3)
+    equal(box.search('show', arguments=['raise', 31])['failure']['outcome'], 'killed by SIGSYS')
+    equal(box.search('show', '--time', 0.001, arguments=['wait'])['failure']['outcome'], 'hangs: every thread waits')
+
+
+@test
+def what_a_program_writes(box):
+    result = box.call('run', box.folder / 'show', 'loud')
+    equal((result.returncode, len(result.stdout)), (0, 110000))
+    failure = box.search('show', arguments=['bytes'])['failure']
+    equal(failure['output'], 'zero \0 half \ufffd\ufffd none \ufffd euro \u20ac\n')
+
+
+@test
+def links_to_files(box):
+    (box.folder / 'root').mkdir()
+    (box.folder / 'show').rename(box.folder / 'root' / 'tool')
+    (box.folder / 'link').symlink_to('root/tool')
+    (box.folder / 'link to root').symlink_to('root')
+    equal(box.call('run', './link', 'exit', 5).returncode, 5)
+    equal(box.call('run', '--root', 'link to root', '/tool', 'exit', 6).returncode, 6)
 
 
 @test
@@ -227,12 +325,36 @@ def root_from_a_tar(box):
         equal((result.returncode, result.stdout.splitlines()[:3]), (0, ['/link: welcome', '/hard: welcome', f'/{long_name}: far away']))
 
 
+def tar_entry(name, kind, body=b'', size=None, link=''):
+    entry = tarfile.TarInfo(name)
+    entry.type, entry.linkname, entry.mode = kind, link, 0o755
+    entry.size = len(body) if size is None else size
+    return entry.tobuf(tarfile.USTAR_FORMAT) + body + bytes(-len(body) % 512)
+
+
+@test
+def strange_tar_files(box):
+    text = b'x' * 700 + b'\n'
+    size = b'12 size=701\n'
+    good = tar_entry('pax', tarfile.XHDTYPE, size) + tar_entry('text', tarfile.REGTYPE, text, size=0) + tar_entry('hard', tarfile.LNKTYPE, link='text')
+    show = tar_entry('show', tarfile.REGTYPE, (box.folder / 'show').read_bytes())
+    (box.folder / 'root.tar').write_bytes(show + good + bytes(1024))
+    result = box.call('run', '--root', 'root.tar', '/show', '/hard')
+    equal((result.returncode, result.stdout[:20]), (0, '/hard: ' + 'x' * 13))
+    for record in (b'9' * 512, b'99999999999999999999 path=y\n', b'18446744073709551615 path=y\n', b'600 path=y\n', b'3 =', b'7 path\n', b'0 path=y\n'):
+        (box.folder / 'root.tar').write_bytes(tar_entry('pax', tarfile.XHDTYPE, record) + show + bytes(1024))
+        result = box.call('run', '--root', 'root.tar', '/show', 'exit', 4)
+        equal((record[:30], result.returncode), (record[:30], 4))
+
+
 @test
 def wrong_use(box):
     equal(box.call().returncode, 2)
     for arguments in (['test'], ['dance'], ['test', '--schedules'], ['test', '--schedules', 'many', 'counter'], ['test', 'missing'],
-                      ['test', '--unknown', 'counter'], ['replay', 'missing.world'], ['run', HERE / 'box_test.py']):
+                      ['test', '--unknown', 'counter'], ['replay', 'missing.world'], ['run', HERE / 'box_test.py'],
+                      ['test', '--timeout', 'nan', 'counter'], ['test', '--time', 'inf', 'counter'], ['test', '--memory', '1e30', 'counter']):
         box.refuses(*arguments)
+    box.refuses('run', './show', *range(17000), because='too many arguments')
     (box.folder / 'root').mkdir()
     for command in ('test', 'run'):
         box.refuses(command, '--root', 'root', '/bin/nothing', because='does not exist in the box')

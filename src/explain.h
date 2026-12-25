@@ -20,15 +20,17 @@ typedef struct {
   char call[160];          // STEP_SYSCALL: name, arguments and result
   enum access_kind access;
   uint8_t size;
+  bool has_sign;           // the program reads it as a number with a sign
+  bool by_kernel;          // the kernel did it for the thread
   uint64_t address, value, old;
   char memory[96];         // name of the memory
   char target[96], old_target[96];  // what the value points to, empty if it is no address
   bool after_free;         // the block was no longer the thread's to use
   trace_t stack;
-  bool differs;            // a run that passes reads `expected` here, written by `writer`
+  bool differs;            // a run that passes reads `expected` here
   uint64_t expected;
-  uint32_t writer;         // NOBODY if the value was there from the start
-  trace_t writer_stack;
+  trace_t writer_stack;    // who had written that; empty if it is not known
+  uint32_t writer;         // NOBODY if this thread does not exist here
   script_t script;         // where the thread stood in its Python code
 } step_t;
 
@@ -36,10 +38,11 @@ typedef struct {
   char name[96];           // the function it started with, or the name it gave itself
   uint32_t number;         // 1 is the first thread of the test, 0 is nobody that matters
   int32_t pid, process;
+  int64_t end_code;        // how it ended, as wait() tells it
   bool alive;              // when the run was over
   bool in_system;          // it waited in the kernel then
-  int signal;              // it was ended by this signal, 0 if not
-  trace_t stack;           // where it stood last
+  char fault[200];         // what it did to memory that was not there, if that was its end
+  trace_t stack;           // where it stood last. Empty if it never began.
   script_t script;         // and in its Python code, if it lives
 } actor_t;
 
@@ -57,11 +60,12 @@ typedef struct {
   actor_t *actors;
   uint32_t actor_count;
   uint32_t culprit;        // the thread that ended the program, NOBODY if it hangs
+  uint32_t origin;         // the first thread that made another process fail, which does not happen in a run that passes, or NOBODY
   step_t *steps;
   uint32_t step_count;
   piece_t pieces[MOST_PIECES];
   uint32_t piece_count;
-  char *output;
+  text_t output;
   bool scripted;           // a Python interpreter ran
 } story_t;
 

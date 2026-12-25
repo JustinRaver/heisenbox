@@ -61,6 +61,32 @@ syscall_t syscall_info(uint64_t number) {
   return (syscall_t){NULL, -1, -1, 0};
 }
 
+bool syscall_moves_data(uint64_t number) {
+  syscall_t info = syscall_info(number);
+  bool begins_or_ends = number == CLONE || number == CLONE3 || number == EXECVE || number == EXECVEAT || number == EXIT_GROUP;
+  return info.name && !info.boring && !begins_or_ends;
+}
+
+static bool range(uint64_t start, uint64_t size, uint64_t *from, uint64_t *to) {
+  const uint64_t end_of_user_memory = 1ull << 38;
+  *from = start;
+  *to = start + size;
+  return size && start < end_of_user_memory && size <= end_of_user_memory - start;
+}
+
+bool syscall_takes_memory(uint64_t number, const uint64_t *arg, uint64_t *from, uint64_t *to) {
+  enum { READ_AND_WRITE = 3, MAP_FIXED = 16, DONT_NEED = 4, FREE = 8, REMOVE = 9, DONT_NEED_LOCKED = 24 };
+  bool takes = number == MUNMAP || number == MREMAP || (number == MMAP && arg[3] & MAP_FIXED) ||
+               (number == MPROTECT && (arg[2] & READ_AND_WRITE) != READ_AND_WRITE) ||
+               (number == MADVISE && (arg[2] == DONT_NEED || arg[2] == FREE || arg[2] == REMOVE || arg[2] == DONT_NEED_LOCKED));
+  return takes && range(arg[0], arg[1], from, to);
+}
+
+bool syscall_replaces_memory(uint64_t number, const uint64_t *arg, uint64_t result, uint64_t *from, uint64_t *to) {
+  if (error_name(result)) return false;
+  return (number == MMAP && range(result, arg[1], from, to)) || (number == MREMAP && result != arg[0] && range(result, arg[2], from, to));
+}
+
 static const char *const errors[] = {
     [1] = "EPERM", [2] = "ENOENT", [3] = "ESRCH", [4] = "EINTR", [5] = "EIO", [6] = "ENXIO", [7] = "E2BIG", [8] = "ENOEXEC",
     [9] = "EBADF", [10] = "ECHILD", [11] = "EAGAIN", [12] = "ENOMEM", [13] = "EACCES", [14] = "EFAULT", [16] = "EBUSY",

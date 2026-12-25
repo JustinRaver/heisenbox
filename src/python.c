@@ -202,10 +202,10 @@ bool python_present(const files_t *files) {
   return false;
 }
 
-script_t python_frame(cpu_t *c, const names_t *n, uint32_t thread, uint64_t satp) {
+script_t python_frame(cpu_t *c, const names_t *n, uint32_t thread, uint32_t age, uint64_t satp) {
   reader_t r = {.cpu = c, .satp = satp};
   uint64_t runtime;
-  if (!satp || !name_object(n, thread, RUNTIME, &runtime) || !read_offsets(&r, runtime)) return (script_t){0};
+  if (!satp || !name_object(n, thread, age, RUNTIME, &runtime) || !read_offsets(&r, runtime)) return (script_t){0};
   uint64_t frame = python_code_frame(&r, current_frame(&r, runtime, n->threads[thread].pid));
   return frame ? read_frame(&r, frame) : (script_t){0};
 }

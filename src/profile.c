@@ -2,6 +2,7 @@
 
 #include "locks.h"
 #include "shared.h"
+#include "syscalls.h"
 
 #define VISITS 12
 #define TARGETS 16
@@ -31,6 +32,10 @@ typedef struct {
     uint32_t count;
     uint64_t target[TARGETS];
   } outer[MAX_THREADS];    // the functions that each thread called from its outermost one
+  struct {
+    uint32_t point;
+    bool moves_data;       // the kernel uses memory of the program for it, or may do so
+  } call[MAX_THREADS];     // the system call in which each thread is
   profile_t *result;
 } watch_t;
 
@@ -90,28 +95,57 @@ static void add_visit(watch_t *w, const thread_t *threads, uint32_t granule, str
   if (!known) v->visit[v->count++ % VISITS] = now;
 }
 
+static void meet(watch_t *w, machine_t *m, uint32_t granule, uint32_t thread, uint32_t point, bool writes) {
+  struct visit now = {thread, point, locks_of(&w->locks, thread), m->schedule.thread_count, writes};
+  if (point != NO_POINT) add_visit(w, m->schedule.threads, granule, now);
+}
+
 static void watch_access(observer_t *o, machine_t *m, const access_t *a) {
   watch_t *w = (watch_t *)o;
   uint32_t thread = shared_thread(&w->shared, m);
-  uint32_t granule = thread == NOBODY ? NOBODY : shared_granule(&w->shared, m, a->va);
+  if (thread == NOBODY || (a->by_kernel && !w->call[thread].moves_data)) return;
+  uint32_t granule = shared_granule(&w->shared, m, a->va);
   if (granule == NOBODY) return;
   bool writes = a->kind == ACCESS_WRITE || a->kind == ACCESS_ATOMIC;
-  if (!w->second) {
-    shared_mark(&w->shared, granule, thread, writes);
-  } else if (shared_conflicts(&w->shared, granule)) {
-    uint32_t point = add_point(w, m, a->pc);
-    struct visit now = {thread, point, locks_of(&w->locks, thread), m->schedule.thread_count, writes};
-    if (point != NO_POINT) add_visit(w, m->schedule.threads, granule, now);
-  }
-  if (writes) locks_change(&w->locks, thread, (uint64_t)granule << 3 | (a->va & 7), a);
+  if (!w->second) shared_mark(&w->shared, granule, thread, writes);
+  else if (shared_conflicts(&w->shared, granule)) meet(w, m, granule, thread, a->by_kernel ? w->call[thread].point : add_point(w, m, a->pc), writes);
+  if (writes && !a->by_kernel) locks_change(&w->locks, thread, (uint64_t)granule << 3 | (a->va & 7), a);
+}
+
+// A thread takes away memory that others may still want to use.
+typedef struct {
+  watch_t *w;
+  machine_t *m;
+  uint32_t thread;
+} taking_t;
+
+static void take_away(void *context, uint32_t granule) {
+  taking_t *t = context;
+  watch_t *w = t->w;
+  if (w->second && shared_conflicts(&w->shared, granule)) meet(w, t->m, granule, t->thread, w->call[t->thread].point, true);
+  if (!w->second && shared_with_others(&w->shared, t->m, granule, t->thread)) shared_mark(&w->shared, granule, t->thread, true);
 }
 
 static void watch_syscall(observer_t *o, machine_t *m, uint64_t pc) {
   watch_t *w = (watch_t *)o;
-  uint32_t point = w->second && shared_thread(&w->shared, m) != NOBODY ? add_point(w, m, pc) : NO_POINT;
+  uint32_t thread = shared_thread(&w->shared, m);
+  uint64_t number = m->cpu.x[17], from, to;
+  if (thread == NOBODY) return;
+  uint32_t point = w->second ? add_point(w, m, pc) : NO_POINT;
   if (point != NO_POINT) w->result->points[point].open = true;
+  w->call[thread].point = point;
+  w->call[thread].moves_data = syscall_moves_data(number);
+  if (syscall_takes_memory(number, &m->cpu.x[10], &from, &to)) shared_range(&w->shared, m, from, to, take_away, &(taking_t){w, m, thread});
+}
+
+static void watch_resumed(observer_t *o, machine_t *m) {
+  watch_t *w = (watch_t *)o;
+  uint32_t thread = shared_thread(&w->shared, m);
+  if (thread != NOBODY) w->call[thread].moves_data = false;
   shared_forget(&w->shared);
 }
+
+static void watch_event(observer_t *o, machine_t *m, const uint64_t *arg) { shared_event(&((watch_t *)o)->shared, m, arg); }
 
 static void watch_call(observer_t *o, machine_t *m, uint64_t target, uint64_t back) {
   watch_t *w = (watch_t *)o;
@@ -139,7 +173,8 @@ void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
   machine_t *m = b->m;
   coverage_t *coverage = m->schedule.coverage;
   static watch_t w;
-  w = (watch_t){.observer = {.access = watch_access, .syscall = watch_syscall, .call = watch_call, .choice = watch_choice}, .result = result};
+  w = (watch_t){.observer = {.access = watch_access, .syscall = watch_syscall, .resumed = watch_resumed,
+                             .call = watch_call, .choice = watch_choice, .event = watch_event}, .result = result};
   result->point_count = result->pair_count = result->thread_count = 0;
   shared_init(&w.shared, m);
   locks_init(&w.locks);
@@ -148,10 +183,11 @@ void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
   m->observer = &w.observer;
   for (int pass = 0; pass < 2; pass++) {
     w.second = pass == 1;
+    shared_begin(&w.shared, w.second);
     for (uint32_t i = 0; i < w.locks.word_count; i++)
       if (!shared_conflicts(&w.shared, (uint32_t)(w.locks.words[i].place >> 3))) w.locks.words[i].no_lock = true;
     locks_begin(&w.locks);
-    shared_forget(&w.shared);
+    memset(w.call, 0, sizeof w.call);
     box_run(b, plan);
   }
   m->observer = NULL;

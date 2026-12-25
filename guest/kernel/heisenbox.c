@@ -22,7 +22,7 @@
 #define EXTENSION 0x09484258
 
 enum { CALL_CHOOSE, CALL_EVENT, CALL_OUTPUT, CALL_INPUT, CALL_START, CALL_EXIT };
-enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER };
+enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER, EVENT_FREE, EVENT_COPY };
 enum { IOCTL_STREAM = 0x4801, IOCTL_START = 0x4802, IOCTL_EXIT = 0x4803 };
 
 static bool present __ro_after_init;
@@ -108,6 +108,20 @@ void heisenbox_timer(s64 ns)
 		tell(EVENT_TIMER, current, ns, 0, 0, 0);
 }
 
+/* These pages are given back. Whoever gets them next uses them for something else. */
+void heisenbox_free(struct page *page, unsigned int order)
+{
+	if (heisenbox_active)
+		tell(EVENT_FREE, current, page_to_phys(page), PAGE_SIZE << order, 0, 0);
+}
+
+/* A process has written to a page that it may not change, and goes on with a copy. */
+void heisenbox_copy(struct page *from, struct page *to)
+{
+	if (heisenbox_active)
+		tell(EVENT_COPY, current, page_to_phys(from), page_to_phys(to), 0, 0);
+}
+
 static int device_open(struct inode *inode, struct file *file)
 {
 	file->private_data = (void *)1L;
@@ -117,17 +131,18 @@ static int device_open(struct inode *inode, struct file *file)
 static ssize_t device_write(struct file *file, const char __user *from, size_t len, loff_t *at)
 {
 	char *page = (char *)__get_free_page(GFP_KERNEL);
-	size_t part = min_t(size_t, len, PAGE_SIZE);
+	size_t done = 0, part;
 
 	if (!page)
 		return -ENOMEM;
-	if (copy_from_user(page, from, part)) {
-		free_page((unsigned long)page);
-		return -EFAULT;
+	for (; done < len; done += part) {
+		part = min_t(size_t, len - done, PAGE_SIZE);
+		if (copy_from_user(page, from + done, part))
+			break;
+		sbi_ecall(EXTENSION, CALL_OUTPUT, (unsigned long)file->private_data, __pa(page), part, 0, 0, 0);
 	}
-	sbi_ecall(EXTENSION, CALL_OUTPUT, (unsigned long)file->private_data, __pa(page), part, 0, 0, 0);
 	free_page((unsigned long)page);
-	return part;
+	return done || !len ? done : -EFAULT;
 }
 
 static ssize_t device_read(struct file *file, char __user *to, size_t len, loff_t *at)
@@ -155,13 +170,13 @@ static long device_ioctl(struct file *file, unsigned int what, unsigned long arg
 		file->private_data = (void *)arg;
 		return 0;
 	case IOCTL_START:
-		if (!capable(CAP_SYS_ADMIN))
+		if (!is_global_init(current))
 			return -EPERM;
 		heisenbox_active = true;
 		ret = sbi_ecall(EXTENSION, CALL_START, 0, 0, 0, 0, 0, 0);
 		return ret.value;
 	case IOCTL_EXIT:
-		if (!capable(CAP_SYS_ADMIN))
+		if (!is_global_init(current))
 			return -EPERM;
 		sbi_ecall(EXTENSION, CALL_EXIT, arg, 0, 0, 0, 0, 0);
 		return 0;

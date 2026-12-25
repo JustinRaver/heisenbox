@@ -175,6 +175,9 @@ uint64_t cpu_sstatus(const cpu_t *c);
 // Reads guest memory without any side effect on the machine. Returns false if unmapped.
 bool cpu_peek(cpu_t *c, uint64_t satp, uint64_t va, void *out, size_t len);
 bool cpu_translate_quiet(cpu_t *c, uint64_t satp, uint64_t va, uint64_t *pa);
+
+// The first mapped page from `va` on, which is the start of one, or `end` if there is none before that.
+uint64_t cpu_find_mapped(cpu_t *c, uint64_t satp, uint64_t va, uint64_t end, uint64_t *pa);
 bool cpu_read_physical(const cpu_t *c, uint64_t pa, void *out, size_t len);
 
 static inline bool pa_in_ram(const cpu_t *c, uint64_t pa, uint64_t len) {

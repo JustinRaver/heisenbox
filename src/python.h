@@ -14,8 +14,8 @@ typedef struct {
 // Whether one of these files is such a CPython.
 bool python_present(const files_t *files);
 
-// The innermost Python frame of a thread, whose memory is mapped by the page table `satp`.
-script_t python_frame(cpu_t *c, const names_t *n, uint32_t thread, uint64_t satp);
+// The innermost Python frame of a thread at a moment. The page table `satp` maps its memory.
+script_t python_frame(cpu_t *c, const names_t *n, uint32_t thread, uint32_t age, uint64_t satp);
 void free_script(script_t *s);
 
 #endif

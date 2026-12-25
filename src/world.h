@@ -16,6 +16,8 @@ typedef struct {
 } world_t;
 
 bool world_save(const world_t *w, const char *path);
-bool world_load(world_t *w, const char *path);
+
+// Returns null, or what is wrong with the file.
+const char *world_load(world_t *w, const char *path);
 
 #endif

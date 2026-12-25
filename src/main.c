@@ -94,10 +94,10 @@ typedef struct {
   char **command;
 } options_t;
 
-static double number(const char *option, const char *text, double least) {
+static double number(const char *option, const char *text, double least, double most) {
   char *end;
   double v = strtod(text, &end);
-  if (*end || end == text || v < least) fail(EXIT_USAGE, "--%s needs a number, not '%s'", option, text);
+  if (*end || end == text || !(v >= least && v <= most)) fail(EXIT_USAGE, "--%s needs a number from %.15g to %.15g, not '%s'", option, least, most, text);
   return v;
 }
 
@@ -116,6 +116,7 @@ static options_t read_options(int argc, char **argv) {
       {"workers", 1, 0, 'w'},   {"save", 1, 0, 'o'},   {"json", 0, 0, 'j'},    {"verbose", 0, 0, 'v'},
       {"search", 1, 0, 'x'},    {"help", 0, 0, 'h'},   {0}};
   options_t o = {.schedules = 10000, .seed = 1, .timeout = 60, .pause = 1, .workers = (int)sysconf(_SC_NPROCESSORS_ONLN)};
+  const double many = 1e15, long_time = 1e9;
   int c, at;
   while ((c = getopt_long(argc, argv, "+", longs, &at)) != -1) {
     const char *name = c == '?' ? "" : longs[at].name;
@@ -137,16 +138,16 @@ static options_t read_options(int argc, char **argv) {
         o.dir = optarg;
         break;
       case 'u': o.user = optarg; break;
-      case 'm': o.memory = (uint64_t)number(name, optarg, 128) << 20; break;
-      case 'n': o.schedules = (uint64_t)number(name, optarg, 1); break;
-      case 't': o.time = number(name, optarg, 0.001); break;
+      case 'm': o.memory = (uint64_t)number(name, optarg, LEAST_MEMORY >> 20, MOST_MEMORY >> 20) << 20; break;
+      case 'n': o.schedules = (uint64_t)number(name, optarg, 1, many); break;
+      case 't': o.time = number(name, optarg, 0.001, long_time); break;
       case 'T':
-        o.timeout = number(name, optarg, 0.001);
+        o.timeout = number(name, optarg, 0.001, long_time);
         o.timeout_given = true;
         break;
-      case 'p': o.pause = number(name, optarg, 0); break;
-      case 'S': o.seed = (uint64_t)number(name, optarg, 0); break;
-      case 'w': o.workers = (int)number(name, optarg, 1); break;
+      case 'p': o.pause = number(name, optarg, 0, long_time); break;
+      case 'S': o.seed = (uint64_t)number(name, optarg, 0, many); break;
+      case 'w': o.workers = (int)number(name, optarg, 1, MOST_WORKERS); break;
       case 'x': o.strategy = strategy_named(optarg); break;
       case 'o': o.save = optarg; break;
       case 'j': o.json = true; break;
@@ -155,7 +156,7 @@ static options_t read_options(int argc, char **argv) {
       default: exit(EXIT_USAGE);
     }
   }
-  if (o.workers > 256) o.workers = 256;
+  if (o.workers > MOST_WORKERS) o.workers = MOST_WORKERS;
   if (optind >= argc) fail(EXIT_USAGE, "what shall I run? Try 'heisenbox --help'.");
   o.command = argv + optind;
   return o;
@@ -242,6 +243,15 @@ static int run_tool(char *const argv[], text_t *out) {
 }
 
 #endif
+
+// The limits of the agent in the guest, see guest/agent.c.
+enum { MOST_SETTINGS = 16384, MOST_SETTING_BYTES = 1 << 22 };
+
+static void check_settings(const text_t *config) {
+  uint32_t count = 0;
+  for (size_t i = 0; i < config->len; i++) count += !config->data[i];
+  if (count >= MOST_SETTINGS || config->len >= MOST_SETTING_BYTES) fail(EXIT_USAGE, "these are too many arguments and variables for a box");
+}
 
 static void add_setting(text_t *config, const char *key, const char *value) {
   text_append(config, key, strlen(key));
@@ -351,13 +361,16 @@ static text_t fill_box(options_t *o, char **shown) {
   if (o->user) add_setting(&config, "user", o->user);
   if (o->setup) add_setting(&config, "setup", o->setup);
   for (char **arg = o->command; *arg; arg++) {
-    add_setting(&config, "arg", arg == o->command ? program : *arg);
+    bool is_program = arg == o->command;
+    const char *word = is_program && !strncmp(program, "/box/", 5) ? base_of(*arg) : *arg;  // whoever gets the .world need not know our folders
+    add_setting(&config, "arg", is_program ? program : *arg);
     if (words.len) text_append(&words, " ", 1);
-    text_append(&words, *arg, strlen(*arg));
+    text_append(&words, word, strlen(word));
   }
   for (size_t i = 0; i < words.len; i++)
     if (words.data[i] == '\n') words.data[i] = ' ';
   *shown = words.data;
+  check_settings(&config);
   archive_add(&a, ".heisenbox/config", file, config.data, config.len);
   archive_finish(&a);
   free(config.data);
@@ -386,6 +399,7 @@ static machine_t *start_box(const world_t *w, const text_t *guest, bool verbose)
 // While the guest unpacks its files they are there twice.
 static uint64_t memory_for(const options_t *o, size_t initrd) {
   uint64_t size = (o->memory ? o->memory : 512ull << 20) + 3 * (uint64_t)initrd;
+  if (size > MOST_MEMORY) fail(EXIT_USAGE, "the files take more memory than a box can have");
   return (size + (2 << 20) - 1) & ~((2ull << 20) - 1);
 }
 
@@ -455,6 +469,7 @@ static void print_found(const failure_t *f, const story_t *story, const char *pa
              (unsigned long long)f->number, seconds, needed, needed == 1 ? "decision is enough" : "decisions are needed");
   }
   print_failure(story, headline);
+  if (!f->number && (f->outcome.reason == STOP_LIMIT || f->outcome.reason == STOP_LATE)) printf("\n  If it is only slow, give it more time with --timeout.\n");
   printf("\n  Run it again: heisenbox replay %s\n", path);
 }
 
@@ -480,11 +495,11 @@ static int test(options_t *o) {
   search_t s;
   failure_t failure = {0};
   search_init(&s, &b, o->strategy, (uint64_t)(o->pause * 1e9), o->seed);
-  bool found = false;
-  while (!found && s.done < o->schedules && (!o->time || now() - start < o->time)) {
+  bool found;
+  do {
     found = search_step(&s, o->schedules - s.done, &failure);
-    progress("%llu schedules, %.0f s", (unsigned long long)s.done, now() - start);
-  }
+    progress("%llu %s, %.0f s", (unsigned long long)s.done, s.done == 1 ? "schedule" : "schedules", now() - start);
+  } while (!found && s.done < o->schedules && (!o->time || now() - start < o->time));
   double searched = now() - start;
   if (found) check_started(&b, &failure.outcome);
 
@@ -530,7 +545,8 @@ static int test(options_t *o) {
 static int replay(options_t *o) {
   world_t w;
   text_t guest = load_guest();
-  if (!world_load(&w, o->command[0])) fail(EXIT_USAGE, "%s is not a failure saved by this version of heisenbox", o->command[0]);
+  const char *problem = world_load(&w, o->command[0]);
+  if (problem) fail(EXIT_USAGE, "%s: %s", o->command[0], problem);
   if (w.guest != hash_of(&guest)) fail(EXIT_BROKEN, "%s was saved with another guest.img", o->command[0]);
   story_t *story = explain_world(&w, &guest, o);
   bool fails = outcome_fails(&story->outcome);

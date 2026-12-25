@@ -1,5 +1,6 @@
 // Runs a schedule under observation and writes down what might matter for the explanation:
-// every use of shared memory, every system call, every change of threads, and the heap.
+// every use of shared memory, every system call, every change of threads, and the heap. Everything gets a number,
+// its order, and that is what "when" means here.
 #ifndef HEISENBOX_WATCH_H
 #define HEISENBOX_WATCH_H
 
@@ -18,13 +19,18 @@ typedef struct {
 typedef struct {
   call_t *calls;
   uint32_t count, cap;
-  uint64_t pc;             // where it was seen last
+  uint64_t pc;             // where it was seen last, 0 before its first step
+  uint32_t age;            // the age of that moment, see names.h
   uint64_t space;          // the page table of its program then
   bool in_system;
+  bool moves_data;         // the kernel may use memory of the program for this call
+  uint16_t system;         // the number of the call
+  uint64_t born, ended;    // when
+  bool has_ended;
   char comm[17];
   struct {
     uint64_t target;
-    uint32_t depth;
+    uint32_t depth, age;
   } outer[OUTER_CALLS];    // the functions it called close to the start of its stack
   uint32_t outer_count;
   uint64_t outer_seen[64];
@@ -33,16 +39,27 @@ typedef struct {
   uint32_t allocating;     // how many calls deep malloc or a relative was called, 0 if it is not running
   allocation_t allocation;
   uint64_t stack_low, stack_high;
+  struct {
+    uint64_t pc, va, sp, order;
+    uint32_t block;        // that had the address
+    enum access_kind kind;
+    bool is_jump;          // there is no code
+    bool mapped;           // there is memory, but not for this
+  } fault;                 // the last time it could not go on; mostly the kernel repairs that
 } tracked_t;
 
 typedef struct {
   uint64_t order;          // position among everything that was written down
   uint32_t thread, granule;
-  uint32_t nth;            // how often the thread has executed this instruction by now
-  access_t access;
+  uint32_t nth;            // how often the thread has done this at this place by now
+  uint32_t block;          // the heap block with the address, or NO_BLOCK
+  uint32_t target, old_target;  // the blocks to which `value` and `old` point, or NO_BLOCK
+  uint32_t age;
+  access_t access;         // `pc` is the system call if the kernel does it
   uint64_t back[NEAR_FRAMES];  // the innermost calls at that time
   uint8_t depth;
   bool by_allocator;       // malloc or a relative did this for its own purposes
+  uint16_t system;         // the number of the system call if the kernel does it
 } entry_t;
 
 typedef struct {
@@ -51,12 +68,14 @@ typedef struct {
   uint64_t pc;             // where the thread that lost the processor stood
   uint64_t delay;
   uint64_t back[MAX_FRAMES];
+  uint32_t age;
   uint8_t depth;
+  bool passes_over;        // choice.next was not chosen either, though it had not even begun
 } change_t;
 
 typedef struct {
   uint64_t order, pc, number, arg[6], result;
-  uint32_t thread;
+  uint32_t thread, age;
   bool returned, waited;   // it waited if other threads had to run before it could return
   uint64_t returned_at;    // position of the return, only if it waited
   char path[80];
@@ -79,7 +98,7 @@ struct watch {
   shared_t shared;
   bool second;
   const map_t *also;       // instructions to write down even if their memory is not shared
-  const files_t *files;    // with the symbols of malloc and its relatives, null if the heap does not matter
+  files_t *files;          // the programs so far. Those of the run are added.
   map_t functions;         // what kind of allocator the function at an address is, plus one
   heap_t heap;
   tracked_t *threads;
@@ -88,7 +107,7 @@ struct watch {
   uint64_t entry_count;
   change_t *changes;
   uint32_t change_count, change_cap;
-  map_t executed;          // how often, by thread and instruction
+  map_t executed;          // how often, by thread, instruction and place
   system_t *systems;       // a ring, too
   uint64_t system_count;
   moments_t *moments;      // null if nobody wants to look
@@ -105,6 +124,19 @@ void watch_free(watch_t *w);
 
 // The innermost calls of a thread at the end of the run. Returns how many it has written.
 uint8_t watch_calls(const tracked_t *t, uint64_t *back, uint32_t most);
+
+// The same in another run if this is the same place there: heap blocks can have other addresses.
+uint64_t watch_place(const watch_t *w, uint32_t block, uint64_t va);
+
+// The bytes of the granule that an access touches, as bits.
+static inline uint32_t bytes_of(const access_t *a) { return ((1u << a->size) - 1) << (a->va & 7) & 0xff; }
+
+// Those that a write has changed.
+static inline uint32_t changed_bytes(const access_t *a) {
+  uint32_t changed = 0;
+  for (uint32_t i = 0; i < a->size; i++) changed |= (uint32_t)((a->value ^ a->old) >> 8 * i & 0xff ? 1 : 0) << i;
+  return changed << (a->va & 7) & 0xff;
+}
 
 static inline const entry_t *entry_at(const watch_t *w, uint64_t i) { return &w->entries[i % MOST_ENTRIES]; }
 static inline uint64_t first_entry(const watch_t *w) { return w->entry_count > MOST_ENTRIES ? w->entry_count - MOST_ENTRIES : 0; }

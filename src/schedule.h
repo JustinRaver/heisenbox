@@ -29,6 +29,20 @@ enum why {
   WHY_KINDS
 };
 
+// What the guest kernel tells. The first argument is the event, the second one a thread: the new
+// one, the one that ends or wakes up, or else the one that runs.
+enum event {
+  EVENT_FORK,             // its number, that of its process, its parent, where its name is
+  EVENT_EXEC,
+  EVENT_EXIT,             // the exit code, where it stood
+  EVENT_MMAP,             // start, end, offset in the file, where its path is
+  EVENT_WAKE,
+  EVENT_YIELD,
+  EVENT_TIMER,            // nanoseconds
+  EVENT_FREE,             // physical address and size of pages that nobody uses any more
+  EVENT_COPY,             // physical addresses of a page and of the copy with which the process goes on
+};
+
 typedef struct {
   uint32_t thread, next;  // names of the thread that ran and of the one that runs instead
   uint32_t why, point, count;
@@ -54,6 +68,7 @@ typedef struct {
   enum why why;
   uint32_t from, to;      // indices of threads
   uint32_t dull;          // whom the default order would have taken
+  uint32_t next;          // whom it takes if `from` does not go on
 } choice_t;
 
 typedef struct {
@@ -61,6 +76,7 @@ typedef struct {
   uint64_t comm;          // physical address of its name there
   uint32_t name;          // the same in every schedule: made from the parent's name and a number
   uint32_t parent, children;
+  uint32_t age;           // how many mappings the machine had when it was created
   int32_t pid, process;
   bool system;            // the agent: always runs first, never part of a schedule
   bool gone;              // it had ended before the test began

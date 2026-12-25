@@ -6,8 +6,6 @@
 
 #include "machine.h"
 
-enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER };
-
 // A thread that keeps the processor for so many clock ticks (of 1 ms) while others want it is
 // probably waiting for one of them in a loop.
 #define SPINNING 3
@@ -117,15 +115,15 @@ thread_t *schedule_find(schedule_t *s, uint64_t task) {
   return at && *at ? &s->threads[*at - 1] : NULL;
 }
 
-static void thread_created(schedule_t *s, uint64_t task, int32_t pid, int32_t process, uint64_t parent_task, uint64_t comm) {
+static void thread_created(schedule_t *s, const uint64_t *arg, uint32_t age) {
   if (s->thread_count == MAX_THREADS) return;
-  thread_t *parent = schedule_find(s, parent_task);
+  thread_t *parent = schedule_find(s, arg[4]);
   thread_t *t = &s->threads[s->thread_count++];
-  *t = (thread_t){.task = task, .comm = comm, .pid = pid, .process = process, .system = pid == 1};
+  *t = (thread_t){.task = arg[1], .comm = arg[5], .pid = (int32_t)arg[2], .process = (int32_t)arg[3], .system = arg[2] == 1, .age = age};
   t->parent = parent ? (uint32_t)(parent - s->threads) : NOBODY;
   t->name = (uint32_t)mix(parent ? parent->name : 0, parent ? ++parent->children : 0);
   t->priority = random_priority(s, t);
-  *map_put(&s->by_task, task) = s->thread_count;
+  *map_put(&s->by_task, t->task) = s->thread_count;
 }
 
 // The agent is about to run the test. From here on the box decides.
@@ -171,13 +169,11 @@ static void timer_started(schedule_t *s, uint64_t ns) {
   if (ns > *longest) *longest = ns;
 }
 
-void schedule_event(machine_t *m, const uint64_t *arg) {
+static void take_note(machine_t *m, const uint64_t *arg) {
   schedule_t *s = &m->schedule;
   thread_t *t = schedule_find(s, arg[1]);
   switch (arg[0]) {
-    case EVENT_FORK:
-      thread_created(s, arg[1], (int32_t)arg[2], (int32_t)arg[3], arg[4], arg[5]);
-      break;
+    case EVENT_FORK: thread_created(s, arg, m->mapping_count); break;
     case EVENT_EXIT:
       if (t) t->ended = ++s->endings, t->end_code = (int64_t)arg[2], t->end_pc = arg[3];
       break;
@@ -189,6 +185,11 @@ void schedule_event(machine_t *m, const uint64_t *arg) {
     case EVENT_EXEC: machine_program_started(m, t); break;
     case EVENT_MMAP: machine_program_mapped(m, t, arg[2], arg[3], arg[4], arg[5]); break;
   }
+}
+
+void schedule_event(machine_t *m, const uint64_t *arg) {
+  if (arg[0] < EVENT_FREE) take_note(m, arg);
+  if (m->observer && m->observer->event) m->observer->event(m->observer, m, arg);
 }
 
 // ---- choosing ----
@@ -277,7 +278,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   for (uint32_t i = 0; i < n; i++) can_go_on |= runnable[i] == s->last;
 
   enum why why = !can_go_on ? WHY_BLOCK : s->interrupted ? WHY_POINT : s->yielded ? WHY_YIELD : s->woke ? WHY_WAKE : WHY_TICK;
-  *made = (choice_t){.why = why, .from = s->last, .dull = runnable[0]};
+  *made = (choice_t){.why = why, .from = s->last, .dull = runnable[0], .next = next_in_order(runnable, n, s->last)};
   if (why == WHY_TICK) last->ticks++;
   if (n == 1) {
     // Nothing to choose, but being stopped takes time as well.
@@ -290,13 +291,13 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   if (m->cpu.icount >= s->rule_end) s->rule_over = true;
   s->choices++;
   bool gives_way = why == WHY_POINT || why == WHY_YIELD || (why == WHY_TICK && last->ticks >= SPINNING);
-  uint32_t dull = can_go_on && (!gives_way || why == WHY_POINT) ? s->last : next_in_order(runnable, n, s->last);
+  uint32_t dull = can_go_on && (!gives_way || why == WHY_POINT) ? s->last : made->next;
 
   uint32_t count = why == WHY_POINT ? s->hits[(size_t)s->last * s->point_count + s->point] : ++last->met[why];
   uint32_t point = why == WHY_POINT ? s->point : 0, choice = dull;
   const departure_t *d = find_departure(s, last->name, why, point, count);
   if (!d) choice = follow_rule(s, runnable, n, why, gives_way, dull);
-  else if (why == WHY_POINT) choice = next_in_order(runnable, n, s->last);  // in case d->next cannot run
+  else if (why == WHY_POINT) choice = made->next;  // in case d->next cannot run
   for (uint32_t i = 0; d && i < n; i++)
     if (s->threads[runnable[i]].name == d->next) choice = runnable[i];
   s->path = mix(s->path, mix(departure_key(last->name, why, point, count), s->threads[choice].name));
@@ -371,7 +372,8 @@ static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, 
       return true;
     }
     // The thread still has to execute this instruction. It is stopped at the next point.
-    if (s->held != NOBODY && s->held != self && s->until == point && s->held_at == place) s->passed = true;
+    bool same_place = s->held_at == place || s->held_at == NOBODY || place == NOBODY;  // nobody knows what a system call touches
+    if (s->held != NOBODY && s->held != self && s->until == point && same_place) s->passed = true;
     for (uint32_t i = 0; i < s->plan.alarms; i++) {
       if (s->plan.alarm[i].point != point) continue;
       if (s->plan.alarm[i].delay ? s->plan.alarm[i].hit != total : s->plan.alarm[i].hit != contested || s->runnable < 2) continue;
