@@ -27,6 +27,10 @@ class Box:
         with tarfile.open(HERE / 'programs' / 'programs.tar') as tar:
             tar.extractall(self.folder, filter='data')
 
+    def make_root(self):
+        (self.folder / 'root' / 'bin').mkdir(parents=True)
+        (self.folder / 'tiny_shell').rename(self.folder / 'root' / 'bin' / 'sh')
+
     def call(self, *arguments):
         return subprocess.run([HEISENBOX, *map(str, arguments)], cwd=self.folder, capture_output=True, text=True, timeout=300)
 
@@ -278,16 +282,22 @@ def what_the_program_gets(box):
     show = box.folder / 'show'
     result = box.call('run', '--add', f'{box.folder / "note"}:/data/note', '--env', 'GREETING=hi', '--dir', '/data', '--user', '1000', show, 'note', 'x y')
     equal((result.returncode, result.stdout), (0, 'note: hello\nx y\nGREETING=hi dir=/data uid=1000\n'))
-    (box.folder / 'root' / 'bin').mkdir(parents=True)
-    (box.folder / 'tiny_shell').rename(box.folder / 'root' / 'bin' / 'sh')
+    box.make_root()
     result = box.call('run', '--setup', 'prepare something', '--root', 'root', './show', '/made')
     equal((result.returncode, result.stdout.splitlines()[0]), (0, '/made: prepare something'))
 
 
 @test
+def a_server_that_is_not_ready(box):
+    box.make_root()
+    for server in ('server that sleeps', 'server with a timer'):
+        result = box.call('run', '--setup', server, '--root', 'root', './client')
+        equal((server, result.returncode, result.stderr.split(',')[0]), (server, 0, 'heisenbox: exit code 0'))
+
+
+@test
 def processes_of_the_setup(box):
-    (box.folder / 'root' / 'bin').mkdir(parents=True)
-    (box.folder / 'tiny_shell').rename(box.folder / 'root' / 'bin' / 'sh')
+    box.make_root()
     result = box.call('test', '--json', '--setup', 'start a server', '--root', 'root', './counter')
     equal(result.returncode, 1)
     failure = json.loads(result.stdout)['failure']

@@ -170,8 +170,8 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
 
 static void timer_started(machine_t *m, thread_t *t, uint64_t ns) {
   schedule_t *s = &m->schedule;
-  if (!s->started || !ns) return;
   if (t) t->alarm = true, t->alarm_at = m->cpu.stretches;
+  if (!s->started || !ns) return;
   uint64_t *longest = &s->timers[63 - __builtin_clzll(ns)];
   if (ns > *longest) *longest = ns;
 }

@@ -57,8 +57,9 @@ static void prepare_system(void) {
   syscall(__NR_clock_settime, 0, day);
   syscall(__NR_sethostname, "heisenbox", 9);
 
+  // Any socket will do. One for the network would tell the machine to expect surprises, see src/syscalls.c.
   struct { char name[16]; short flags; char rest[22]; } loopback = {"lo", 1, {0}};
-  int s = (int)syscall(__NR_socket, 2, 1, 0);
+  int s = (int)syscall(__NR_socket, 1 /* AF_UNIX */, 1, 0);
   ioctl(s, 0x8914, &loopback);
   close(s);
 }

@@ -162,7 +162,6 @@ static int64_t sbi_heisenbox(machine_t *m, uint64_t function, const uint64_t *a,
     }
     case CALL_START:
       schedule_start(&m->schedule);
-      m->cpu.surprises = false;  // the agent has set up the network
       machine_stop(m, STOP_START);
       return SBI_OK;
     case CALL_EXIT:

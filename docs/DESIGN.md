@@ -150,7 +150,8 @@ kernel wakes up some threads later than they have asked for, by up to 64 ms, and
 up for nothing can sleep again with the same timer. The kernel gets another 10 ms to finish what it may
 still have to do for a thread that waits. And once the program has asked for something that may happen
 later without a thread that does it, such as a timer that rings again, a limit of processor time or a
-network connection, there is no proof any more.
+network connection, there is no proof any more. All this includes the processes that a setup command has
+left behind.
 `tests/programs/loops.c` holds loops that go on for ever, and loops that only look like it.
 
 Some loops cannot be recognized like that, for example one that counts its rounds, or two threads that
