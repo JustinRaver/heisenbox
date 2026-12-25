@@ -178,11 +178,13 @@ spidermonkey() {
   qemu-riscv64 $obj/jscpucfg > $obj/jsautocfg.h
   $gen jskwgen.c -o $obj/jskwgen
   qemu-riscv64 $obj/jskwgen $obj/jsautokw.h
-  make -s -j "$JOBS" -f Makefile.ref CC="$CC -static -std=gnu11 -fpermissive -w" AR=$AR \
+  make -s -j "$JOBS" -f Makefile.ref $made CC="$CC -static -std=gnu11 -fpermissive -w" AR=$AR \
     RANLIB=true JS_THREADSAFE=1 OPTIMIZER="$OPT" XCFLAGS="-pthread -I$rad/include" \
     $obj/libjs.a > /dev/null
 }
 obj=Linux_All_DBG.OBJ
+# The headers that the generators wrote. make would build and start these programs once more, without qemu.
+made="-o $obj/jsautocfg.h -o $obj/jsautokw.h -o $obj/jsautooplen.h"
 
 # bug1: the JavaScript engine of a Firefox 1.9.2 tree. Firefox's configure needs autoconf 2.13, so
 # the engine is built with its own Makefile.ref. That file is out of date: it lists a source file
@@ -204,8 +206,10 @@ $gen jscpucfg.cpp -o $obj/jscpucfg
 qemu-riscv64 $obj/jscpucfg > $obj/jsautocfg.h
 $gen jskwgen.cpp -o $obj/jskwgen
 qemu-riscv64 $obj/jskwgen $obj/jsautokw.h
+$gen jsoplengen.cpp -o $obj/jsoplengen
+qemu-riscv64 $obj/jsoplengen $obj/jsautooplen.h
 # Both libraries define freedtoa; the original links them as shared libraries, where that is harmless.
-make -s -j "$JOBS" -f Makefile.ref CC="$CC -static -w" \
+make -s -j "$JOBS" -f Makefile.ref $made CC="$CC -static -w" \
   CXX="$CXX -static -w -fpermissive -pthread -Dfreedtoa=js_freedtoa -DJS_HAVE_STDINT_H $JS_DEFINES -I$rad/include" \
   AR=$AR RANLIB=true JS_THREADSAFE=1 OPTIMIZER="$OPT" $obj/libjs.a > /dev/null
 d=$(dest radbench bug1 "")
