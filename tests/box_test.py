@@ -6,7 +6,7 @@
 --state writes the hash of the machine at the end of each failure to a file, so that
 different computers can be compared.
 """
-import concurrent.futures, io, json, os, pathlib, re, subprocess, sys, tarfile, tempfile
+import concurrent.futures, io, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 HEISENBOX = HERE.parent / 'heisenbox'
@@ -482,6 +482,16 @@ def python_memory_that_makes_no_sense(box):
 def no_python_no_script(box):
     failure = box.search('counter')['failure']
     assert not [item for item in failure['steps'] + failure['threads'] if 'script' in item], failure
+
+
+@test
+def says_what_is_wrong(box):
+    box.refuses('test', '.', because='. is a directory, not a program')
+    box.refuses('./counter', because="there is no command './counter'. Try 'heisenbox test ./counter'.")
+    box.refuses('dance', because="there is no command 'dance'. Try 'heisenbox --help'.")
+    shutil.copy(HEISENBOX, box.folder / 'alone')
+    result = subprocess.run([box.folder / 'alone', 'run', './show'], cwd=box.folder, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 3 and "A release contains it; 'make guest' builds it." in result.stderr, result
 
 
 def run(function):

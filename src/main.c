@@ -34,7 +34,7 @@ static const char USAGE[] =
     "  heisenbox run [options] PROGRAM [ARGUMENT...]    run once in the default order\n"
     "\n"
     "PROGRAM is a Linux program for riscv64: a statically linked file of this computer, or a\n"
-    "command in a container image.\n"
+    "command in a container image. It reads nothing from standard input.\n"
     "\n"
     "What is in the box\n"
     "  --image NAME          file system, environment and user of a container image (needs docker)\n"
@@ -48,16 +48,17 @@ static const char USAGE[] =
     "\n"
     "How to search\n"
     "  --schedules N         give up after N schedules (10000)\n"
-    "  --time SECONDS        give up after this time\n"
-    "  --timeout SECONDS     a run that takes so much longer than the first hangs (60, or 10 of\n"
-    "                        pure work; waiting costs no real time)\n"
+    "  --time SECONDS        no further group of runs begins after this time\n"
+    "  --timeout SECONDS     a run hangs if it takes so much longer than the first one (60). This is\n"
+    "                        time in the box: waiting costs you none. A run that only computes may be\n"
+    "                        stopped earlier, unless you give this option.\n"
     "  --pause SECONDS       threads may be stopped for so long, so that timers expire (1)\n"
     "  --seed N              another sequence of random schedules (1)\n"
     "  --workers N           processes to use (one per processor)\n"
     "  --search HOW          guided, or pct or random to compare it with (guided)\n"
     "\n"
     "What comes out\n"
-    "  --save FILE           where to keep the failure (PROGRAM.world)\n"
+    "  --save FILE           where to keep the failure, replacing that file (PROGRAM.world)\n"
     "  --json                print the result as JSON\n"
     "  --verbose             show what the guest system prints\n"
     "\n"
@@ -205,7 +206,7 @@ static text_t load_guest(void) {
     snprintf(path, sizeof path, "%s/%s", self, places[i]);
     if (read_whole_file(path, &t)) return t;
   }
-  fail(EXIT_BROKEN, "guest.img, the Linux system for the box, is not in %s", self);
+  fail(EXIT_BROKEN, "guest.img, the Linux system for the box, is not in %s. A release contains it; 'make guest' builds it.", self);
 }
 
 // ---- filling the box ----
@@ -346,12 +347,14 @@ static text_t fill_box(options_t *o, char **shown) {
   char program[4200];
   struct stat st;
   snprintf(program, sizeof program, "%s", o->command[0]);
-  if (!stat(o->command[0], &st) && S_ISREG(st.st_mode) && (!has_system || strncmp(o->command[0], "/", 1))) {
+  bool here = !stat(o->command[0], &st);
+  if (here && S_ISREG(st.st_mode) && (!has_system || strncmp(o->command[0], "/", 1))) {
     check_program(o->command[0], has_system);
     snprintf(program, sizeof program, "/box/%s", base_of(o->command[0]));
     if (!archive_add_host_path(&a, o->command[0], program)) fail(EXIT_BROKEN, "cannot read %s", o->command[0]);
     if (!o->dir) o->dir = "/box";
   } else if (!has_system) {
+    if (here) fail(EXIT_USAGE, "%s is %s, not a program", o->command[0], S_ISDIR(st.st_mode) ? "a directory" : "not a file");
     fail(EXIT_USAGE, "%s does not exist. For a command of a container image, use --image.", o->command[0]);
   }
   if (!has_system) add_setting(&config, "env", "PATH=/box:/usr/bin:/bin");
@@ -588,6 +591,13 @@ static int run(options_t *o) {
   return signal ? 128 + signal : (int)(outcome.exit_code >> 8 & 0xff);
 }
 
+static _Noreturn void no_command(const char *word) {
+  struct stat st;
+  if (stat(word, &st) || !S_ISREG(st.st_mode)) fail(EXIT_USAGE, "there is no command '%s'. Try 'heisenbox --help'.", word);
+  const char *dot = strrchr(word, '.');
+  fail(EXIT_USAGE, "there is no command '%s'. Try 'heisenbox %s %s'.", word, dot && !strcmp(dot, ".world") ? "replay" : "test", word);
+}
+
 int main(int argc, char **argv) {
   if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help")) {
     printf("%s", USAGE);
@@ -599,10 +609,9 @@ int main(int argc, char **argv) {
   }
   static char name[] = "heisenbox";
   const char *command = argv[1];
+  int (*action)(options_t *) = !strcmp(command, "test") ? test : !strcmp(command, "replay") ? replay : !strcmp(command, "run") ? run : NULL;
+  if (!action) no_command(command);
   argv[1] = name;  // getopt puts it into its messages
   options_t o = read_options(argc - 1, argv + 1);
-  if (!strcmp(command, "test")) return test(&o);
-  if (!strcmp(command, "replay")) return replay(&o);
-  if (!strcmp(command, "run")) return run(&o);
-  fail(EXIT_USAGE, "there is no command '%s'. Try 'heisenbox --help'.", command);
+  return action(&o);
 }
