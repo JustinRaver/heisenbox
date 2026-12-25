@@ -6,7 +6,7 @@
 --state writes the hash of the machine at the end of each failure to a file, so that
 different computers can be compared.
 """
-import concurrent.futures, io, json, os, pathlib, re, shutil, subprocess, sys, tarfile, tempfile
+import concurrent.futures, io, json, os, pathlib, re, shutil, signal, subprocess, sys, tarfile, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 HEISENBOX = HERE.parent / 'heisenbox'
@@ -492,6 +492,33 @@ def says_what_is_wrong(box):
     shutil.copy(HEISENBOX, box.folder / 'alone')
     result = subprocess.run([box.folder / 'alone', 'run', './show'], cwd=box.folder, capture_output=True, text=True, timeout=300)
     assert result.returncode == 3 and "A release contains it; 'make guest' builds it." in result.stderr, result
+
+
+def with_docker(box, script, **variables):
+    (box.folder / 'fake').mkdir(exist_ok=True)
+    (box.folder / 'fake' / 'docker').write_text(f'#!/bin/sh\necho "$1" >> "$LOG"\n{script}\n')
+    (box.folder / 'fake' / 'docker').chmod(0o755)
+    (box.folder / 'log').write_text('')
+    environment = dict(os.environ, PATH=f'{box.folder / "fake"}:{os.environ["PATH"]}', LOG=str(box.folder / 'log'), **variables)
+    result = subprocess.run([HEISENBOX, 'run', '--image', 'some', 'true'], env=environment, capture_output=True, text=True, timeout=60,
+                            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    return result, (box.folder / 'log').read_text().split()
+
+
+@test
+def docker_cannot_create(box):
+    result, calls = with_docker(box, 'exit 1')
+    equal((result.returncode, result.stderr, calls), (3, 'heisenbox: docker cannot create a container from the image some for linux/riscv64\n', ['create']))
+
+
+@test
+def a_signal_while_the_image_is_read(box):
+    os.mkfifo(box.folder / 'never')
+    # Reading a pipe that nobody writes to lasts until the signal ends it.
+    script = 'case $1 in\ncreate) echo 0123 ;;\nexport) kill -$SIGNAL $PPID; exec cat "$NEVER" ;;\nesac'
+    for number in (signal.SIGINT, signal.SIGTERM):
+        result, calls = with_docker(box, script, SIGNAL=str(int(number)), NEVER=str(box.folder / 'never'))
+        equal((result.returncode, calls), (-number, ['create', 'export', 'rm']))
 
 
 def run(function):

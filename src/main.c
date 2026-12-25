@@ -10,6 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifndef __wasm__
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
 #endif
@@ -215,31 +216,65 @@ static text_t load_guest(void) {
 
 #ifdef __wasm__
 
-static int run_tool(char *const argv[], text_t *out) {
-  (void)argv, (void)out;
+static volatile int interrupted;
+
+static void hold_signals(void) {}
+static void obey_signals(void) {}
+
+static int run_tool(char *const argv[], text_t *out, bool spared) {
+  (void)argv, (void)out, (void)spared;
   return NO_SUCH_TOOL;
 }
 
 #else
 
+static volatile sig_atomic_t interrupted, running_tool;
+static const int SIGNALS[] = {SIGINT, SIGTERM, SIGHUP};
+static struct sigaction before_hold[3];
+
+static void note_signal(int number) {
+  interrupted = number;
+  if (running_tool) kill(running_tool, number);
+}
+
+// While there is something to clean up, a signal only ends the tool that runs.
+static void hold_signals(void) {
+  struct sigaction note = {.sa_handler = note_signal, .sa_flags = SA_RESTART};
+  for (int i = 0; i < 3; i++) {
+    sigaction(SIGNALS[i], NULL, &before_hold[i]);
+    if (before_hold[i].sa_handler != SIG_IGN) sigaction(SIGNALS[i], &note, NULL);
+  }
+}
+
+static void obey_signals(void) {
+  for (int i = 0; i < 3; i++) sigaction(SIGNALS[i], &before_hold[i], NULL);
+  if (interrupted) raise(interrupted);
+}
+
 // Returns the exit code of the tool, NO_SUCH_TOOL if there is none, or -1 if a signal ended it.
-static int run_tool(char *const argv[], text_t *out) {
+// A spared tool is not ended by a signal, also not by Ctrl-C, which reaches a whole process group.
+static int run_tool(char *const argv[], text_t *out, bool spared) {
   int ends[2];
   if (pipe(ends)) fail(EXIT_BROKEN, "pipe: %s", strerror(errno));
   pid_t pid = fork();
   if (pid < 0) fail(EXIT_BROKEN, "fork: %s", strerror(errno));
   if (!pid) {
+    if (spared) setpgid(0, 0);
     dup2(ends[1], 1);
     close(ends[0]), close(ends[1]);
     execvp(argv[0], argv);
     _exit(NO_SUCH_TOOL);
   }
+  if (spared) setpgid(pid, pid);  // the child may not have done it yet
+  else running_tool = pid;
+  if (!spared && interrupted) kill(pid, interrupted);
   close(ends[1]);
   char part[1 << 16];
   for (ssize_t got; (got = read(ends[0], part, sizeof part)) > 0;) text_append(out, part, (size_t)got);
   close(ends[0]);
   int status = 0;
   waitpid(pid, &status, 0);
+  running_tool = 0;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -263,15 +298,19 @@ static void add_setting(text_t *config, const char *key, const char *value) {
 static void add_image(archive_t *a, text_t *config, options_t *o) {
   text_t id = {0}, tar = {0}, about = {0};
   char *create[] = {"docker", "create", "--platform", "linux/riscv64", (char *)o->image, "true", NULL};
-  int created = run_tool(create, &id);
+  hold_signals();
+  int created = run_tool(create, &id, false);
+  if (!id.len) obey_signals();  // there is no container to remove
   if (created == NO_SUCH_TOOL) fail(EXIT_BROKEN, "--image needs docker to read the image, and cannot find it");
-  if (created || !id.len) fail(EXIT_BROKEN, "docker has no image %s for linux/riscv64", o->image);
+  if (!id.len || (created && !interrupted)) fail(EXIT_BROKEN, "docker cannot create a container from the image %s for linux/riscv64", o->image);
   id.data[strcspn(id.data, "\n")] = 0;
   char *export[] = {"docker", "export", id.data, NULL}, *delete[] = {"docker", "rm", id.data, NULL};
   char *inspect[] = {"docker", "inspect", "--format", "{{.Config.WorkingDir}}\n{{.Config.User}}\n{{range .Config.Env}}{{println .}}{{end}}", id.data, NULL};
-  int failed = run_tool(export, &tar) | run_tool(inspect, &about);
+  int failed = interrupted || run_tool(export, &tar, false);
+  failed = failed || interrupted || run_tool(inspect, &about, false);
   text_t ignored = {0};
-  run_tool(delete, &ignored);
+  run_tool(delete, &ignored, true);
+  obey_signals();
   if (failed || !archive_add_tar(a, tar.data, tar.len)) fail(EXIT_BROKEN, "cannot read the image %s", o->image);
 
   int line_number = 0;
