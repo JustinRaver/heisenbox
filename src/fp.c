@@ -13,6 +13,8 @@
 
 #define BOX 0xffffffff00000000ull
 
+#ifndef __wasm__
+
 void fp_set_rounding(cpu_t *c, uint32_t frm) {
   static const int host[8] = {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD,
                               FE_TONEAREST, FE_TONEAREST,  FE_TONEAREST, FE_TONEAREST};
@@ -33,6 +35,14 @@ void fp_write_flags(cpu_t *c, uint32_t flags) {
   feclearexcept(FE_ALL_EXCEPT);
   c->fflags = flags & 31;
 }
+
+#else  // the integer routines do everything
+
+void fp_set_rounding(cpu_t *c, uint32_t frm) { c->frm = frm & 7; }
+uint32_t fp_read_flags(cpu_t *c) { return c->fflags; }
+void fp_write_flags(cpu_t *c, uint32_t flags) { c->fflags = flags & 31; }
+
+#endif
 
 static uint64_t unbox(uint64_t bits) { return (bits & BOX) == BOX ? bits & ~BOX : NAN_SINGLE; }
 
@@ -59,8 +69,10 @@ static bool is_signaling(bool wide, uint64_t v) { return is_nan(wide, v) && !(v 
 
 enum { ADD, SUB, MUL, DIV, SQRT = 11 };
 
+static bool host_can_do(const cpu_t *c, uint32_t rm) { return HOST_HAS_FLAGS && rm == c->frm && rm < RMM; }
+
 static uint64_t arithmetic(cpu_t *c, bool wide, uint32_t what, uint64_t a, uint64_t b, uint32_t rm) {
-  if (rm == c->frm && rm < RMM) {
+  if (host_can_do(c, rm)) {
     if (wide) {
       double x = as_double(a), y = as_double(b);
       double r = what == ADD ? x + y : what == SUB ? x - y : what == MUL ? x * y : what == DIV ? x / y : sqrt(x);
@@ -86,7 +98,7 @@ static uint64_t fused(cpu_t *c, bool wide, uint32_t insn, uint64_t a, uint64_t b
   uint64_t sign = wide ? 1ull << 63 : 1ull << 31;
   if (insn & 8 && !is_nan(wide, a)) a ^= sign;  // FNMSUB and FNMADD
   if (insn & 4 && !is_nan(wide, d)) d ^= sign;  // FMSUB and FNMADD
-  if (rm == c->frm && rm < RMM) {
+  if (host_can_do(c, rm)) {
     if (wide) {
       double r = fma(as_double(a), as_double(b), as_double(d));
       if (ordinary_d(r)) return as_bits(r);

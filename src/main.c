@@ -6,11 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifndef __wasm__
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -199,6 +201,18 @@ static text_t load_guest(void) {
 
 // ---- filling the box ----
 
+#define NO_SUCH_TOOL 127
+
+#ifdef __wasm__
+
+static int run_tool(char *const argv[], text_t *out) {
+  (void)argv, (void)out;
+  return NO_SUCH_TOOL;
+}
+
+#else
+
+// Returns the exit code of the tool, NO_SUCH_TOOL if there is none, or -1 if a signal ended it.
 static int run_tool(char *const argv[], text_t *out) {
   int ends[2];
   if (pipe(ends)) fail(EXIT_BROKEN, "pipe: %s", strerror(errno));
@@ -208,8 +222,7 @@ static int run_tool(char *const argv[], text_t *out) {
     dup2(ends[1], 1);
     close(ends[0]), close(ends[1]);
     execvp(argv[0], argv);
-    fprintf(stderr, "heisenbox: cannot run %s: %s\n", argv[0], strerror(errno));
-    _exit(127);
+    _exit(NO_SUCH_TOOL);
   }
   close(ends[1]);
   char part[1 << 16];
@@ -217,8 +230,10 @@ static int run_tool(char *const argv[], text_t *out) {
   close(ends[0]);
   int status = 0;
   waitpid(pid, &status, 0);
-  return status;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+
+#endif
 
 static void add_setting(text_t *config, const char *key, const char *value) {
   text_append(config, key, strlen(key));
@@ -229,7 +244,9 @@ static void add_setting(text_t *config, const char *key, const char *value) {
 static void add_image(archive_t *a, text_t *config, options_t *o) {
   text_t id = {0}, tar = {0}, about = {0};
   char *create[] = {"docker", "create", "--platform", "linux/riscv64", (char *)o->image, "true", NULL};
-  if (run_tool(create, &id) || !id.len) fail(EXIT_BROKEN, "docker has no image %s for linux/riscv64", o->image);
+  int created = run_tool(create, &id);
+  if (created == NO_SUCH_TOOL) fail(EXIT_BROKEN, "--image needs docker to read the image, and cannot find it");
+  if (created || !id.len) fail(EXIT_BROKEN, "docker has no image %s for linux/riscv64", o->image);
   id.data[strcspn(id.data, "\n")] = 0;
   char *export[] = {"docker", "export", id.data, NULL}, *delete[] = {"docker", "rm", id.data, NULL};
   char *inspect[] = {"docker", "inspect", "--format", "{{.Config.WorkingDir}}\n{{.Config.User}}\n{{range .Config.Env}}{{println .}}{{end}}", id.data, NULL};
@@ -276,7 +293,7 @@ static void check_program(const char *path, bool has_system) {
     if (!has_system) fail(EXIT_USAGE, "%s is not a Linux program. For a script, give the box a system with --image.", path);
     return;
   }
-  if (h[4] != 2 || h[18] != 243) fail(EXIT_USAGE, "%s is not built for riscv64. See 'Building for the box' in the README.", path);
+  if (h[4] != 2 || h[18] != 243) fail(EXIT_USAGE, "%s is not built for riscv64. See 'Build the program for the box' in the README.", path);
   uint64_t table = 0;
   uint16_t entry, count;
   memcpy(&table, h + 32, 8), memcpy(&entry, h + 54, 2), memcpy(&count, h + 56, 2);
@@ -365,9 +382,11 @@ static uint64_t memory_for(const options_t *o, size_t initrd) {
 }
 
 static int terminal_width(void) {
+#ifndef __wasm__
   struct winsize size;
-  if (ioctl(1, TIOCGWINSZ, &size) || !size.ws_col) return 100;
-  return size.ws_col;
+  if (!ioctl(1, TIOCGWINSZ, &size) && size.ws_col) return size.ws_col;
+#endif
+  return 100;
 }
 
 static bool use_color(void) { return isatty(1) && !getenv("NO_COLOR"); }

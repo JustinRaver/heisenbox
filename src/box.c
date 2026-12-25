@@ -5,8 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifndef __wasm__
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 void box_init(box_t *b, machine_t *m, int workers) {
   *b = (box_t){.m = m, .workers = workers, .instruction_limit = 2000000000, .time_limit = 60000000000};
@@ -64,6 +66,18 @@ void *shared_memory(size_t size) {
   return p;
 }
 
+#ifdef __wasm__
+
+// There are no processes in a browser. The jobs clean up behind themselves, so they may run
+// in this one, and lead to the same results.
+uint64_t box_run_jobs(box_t *b, uint64_t count, job_t *job, void *context) {
+  for (uint64_t i = 0; i < count; i++)
+    if (job(b, context, i)) return i;
+  return count;
+}
+
+#else
+
 uint64_t box_run_jobs(box_t *b, uint64_t count, job_t *job, void *context) {
   struct {
     _Atomic uint64_t next, best;
@@ -99,3 +113,5 @@ uint64_t box_run_jobs(box_t *b, uint64_t count, job_t *job, void *context) {
   munmap(shared, sizeof *shared);
   return best;
 }
+
+#endif

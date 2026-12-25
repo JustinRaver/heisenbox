@@ -2,3 +2,4 @@
 /heisenbox
 *.world
 .DS_Store
+/web/heisenbox.wasm

@@ -24,6 +24,13 @@
 #define PRESERVE_NONE
 #endif
 
+// WebAssembly cannot tell the flags of a floating-point operation, nor round in another way.
+#ifdef __wasm__
+enum { HOST_HAS_FLAGS = 0 };
+#else
+enum { HOST_HAS_FLAGS = 1 };
+#endif
+
 #define RAM_BASE 0x80000000ull
 #define PAGE_SIZE 4096ull
 #define PAGE_MASK (~(PAGE_SIZE - 1))

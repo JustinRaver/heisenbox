@@ -19,8 +19,23 @@ guest: | build
 	docker build -q -t heisenbox-toolchain guest
 	docker run --rm -v "$(CURDIR)/guest:/guest:ro" -v "$(CURDIR)/build:/out" -v heisenbox-guest:/build heisenbox-toolchain sh /guest/build.sh
 
+# heisenbox for browsers. Needs clang with its WebAssembly runtime, lld and wasi-libc.
+WASM_CC ?= clang --target=wasm32-wasi
+WASM_FLAGS = -O2 -mtail-call -mbulk-memory -msign-ext -mnontrapping-fptoint \
+  -D_WASI_EMULATED_MMAN -Dmmap=web_mmap -Dmunmap=web_munmap
+WASM_OBJECTS = $(patsubst src/%.c,build/web/%.o,$(wildcard src/*.c)) build/web/memory.o
+
+web/heisenbox.wasm: $(WASM_OBJECTS)
+	$(WASM_CC) $(WASM_FLAGS) -s -Wl,-z,stack-size=1048576 -o $@ $^
+
+build/web/%.o: src/%.c $(wildcard src/*.h) src/interp.inc Makefile | build
+	$(WASM_CC) $(WASM_FLAGS) $(FLAGS) -c -o $@ $<
+
+build/web/memory.o: web/memory.c Makefile | build
+	$(WASM_CC) $(WASM_FLAGS) $(FLAGS) -c -o $@ $<
+
 build:
-	mkdir -p build
+	mkdir -p build/web
 
 test: heisenbox $(TESTS)
 	build/isa_test tests/isa/riscv-tests.tar

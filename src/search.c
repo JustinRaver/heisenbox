@@ -389,6 +389,7 @@ static bool try_schedule(box_t *b, void *context, uint64_t job) {
   coverage_begin(&s->coverage);
   b->m->schedule.record = true;
   r->outcome = box_run(b, &plan);
+  b->m->schedule.record = false;
   write_report(s, r, g->trials[job].kind == TRY_FIRST, &g->total[job * b->points.count], &g->contested[job * b->points.count]);
   coverage_end(&s->coverage, &b->m->cpu);
   return outcome_fails(&r->outcome);

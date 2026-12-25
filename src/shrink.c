@@ -32,7 +32,7 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
   const attempt_t *a = context;
   const departure_t *all = a->all->list;
   uint32_t n = a->all->count, count = 0;
-  if (!list) list = malloc(n * sizeof *list + 1);
+  list = realloc(list, n * sizeof *list + 1);
   if (!list) abort();
   if (a->what == WHOLE) {
     memcpy(list, all, n * sizeof *list);

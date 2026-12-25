@@ -32,7 +32,7 @@ static enum csr_effect write_sstatus(cpu_t *c, uint64_t v) {
   c->spie = (v & SSTATUS_SPIE) != 0;
   c->spp = (v & SSTATUS_SPP) != 0;
   c->fs = (uint32_t)(v >> 13 & 3);
-  c->fp_ready = c->fs == 3 && c->frm < RMM;
+  c->fp_ready = HOST_HAS_FLAGS && c->fs == 3 && c->frm < RMM;
   c->sum = (v & SSTATUS_SUM) != 0;
   if (mxr != c->mxr) {
     c->mxr = mxr;
@@ -82,7 +82,7 @@ static enum csr_effect csr_write(cpu_t *c, uint32_t number, uint64_t v) {
     case 0x001: case 0x002: case 0x003:
       if (!c->fs) return CSR_ILLEGAL;
       c->fs = 3;
-      c->fp_ready = c->frm < RMM;
+      c->fp_ready = HOST_HAS_FLAGS && c->frm < RMM;
       if (number != 2) fp_write_flags(c, (uint32_t)v & 31);
       if (number != 1) fp_set_rounding(c, (uint32_t)(number == 2 ? v : v >> 5) & 7);
       return CSR_DONE;

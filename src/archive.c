@@ -223,6 +223,9 @@ bool archive_add_host_path(archive_t *a, const char *host, const char *guest) {
   struct stat st;
   if (lstat(host, &st)) return false;
   file_info_t info = {.mode = st.st_mode & (S_IFMT | 07777)};  // everything belongs to root in there
+#ifdef __wasm__
+  info.mode |= 0755;  // a browser knows no permissions
+#endif
   if (S_ISDIR(st.st_mode)) {
     archive_add(a, guest, info, NULL, 0);
     return add_directory(a, host, guest);
