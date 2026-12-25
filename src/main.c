@@ -1,0 +1,522 @@
+// The command line.
+#include <errno.h>
+#include <fcntl.h>
+#include <getopt.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+#include "archive.h"
+#include "explain.h"
+#include "explore.h"
+#include "world.h"
+
+#define VERSION "0.1.0"
+
+enum { EXIT_FOUND = 1, EXIT_USAGE = 2, EXIT_BROKEN = 3 };
+
+static const char USAGE[] =
+    "heisenbox finds the thread schedule that makes a program fail, and explains it.\n"
+    "\n"
+    "  heisenbox test [options] PROGRAM [ARGUMENT...]   look for a schedule that fails\n"
+    "  heisenbox replay [options] FILE.world            run a saved failure again\n"
+    "  heisenbox run [options] PROGRAM [ARGUMENT...]    run once in the default order\n"
+    "\n"
+    "PROGRAM is a Linux program for riscv64: a statically linked file of this computer, or a\n"
+    "command in a container image.\n"
+    "\n"
+    "What is in the box\n"
+    "  --image NAME          file system, environment and user of a container image (needs docker)\n"
+    "  --root PATH           file system from a directory or a tar file\n"
+    "  --add PATH[:TARGET]   put a file or directory into the box, at /box/NAME or at TARGET\n"
+    "  --setup COMMAND       run this shell command once before the tests start\n"
+    "  --env NAME=VALUE      set a variable\n"
+    "  --dir PATH            working directory\n"
+    "  --user NAME           user to run as\n"
+    "  --memory MB           memory of the box (512, or more if the file system needs it)\n"
+    "\n"
+    "How to search\n"
+    "  --schedules N         give up after N schedules (10000)\n"
+    "  --time SECONDS        give up after this time\n"
+    "  --timeout SECONDS     a run that takes longer hangs (60; waiting costs no real time)\n"
+    "  --seed N              another sequence of random schedules (1)\n"
+    "  --workers N           processes to use (one per processor)\n"
+    "\n"
+    "What comes out\n"
+    "  --save FILE           where to keep the failure (PROGRAM.world)\n"
+    "  --json                print the result as JSON\n"
+    "  --verbose             show what the guest system prints\n"
+    "\n"
+    "Exit code: 0 no failure found, 1 failure found, 2 wrong usage, 3 heisenbox could not work.\n";
+
+static _Noreturn void fail(int code, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  fprintf(stderr, "heisenbox: ");
+  vfprintf(stderr, format, args);
+  fprintf(stderr, "\n");
+  va_end(args);
+  exit(code);
+}
+
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+// ---- options ----
+
+typedef struct {
+  const char *image, *root, *setup, *dir, *user, *save;
+  const char *add[64], *env[256];
+  int add_count, env_count;
+  uint64_t memory, schedules, seed;
+  double time, timeout;
+  int workers;
+  bool json, verbose;
+  char **command;
+} options_t;
+
+static double number(const char *option, const char *text, double least) {
+  char *end;
+  double v = strtod(text, &end);
+  if (*end || end == text || v < least) fail(EXIT_USAGE, "--%s needs a number, not '%s'", option, text);
+  return v;
+}
+
+static options_t read_options(int argc, char **argv) {
+  static const struct option longs[] = {
+      {"image", 1, 0, 'i'},     {"root", 1, 0, 'r'},   {"add", 1, 0, 'a'},     {"setup", 1, 0, 's'},
+      {"env", 1, 0, 'e'},       {"dir", 1, 0, 'd'},    {"user", 1, 0, 'u'},    {"memory", 1, 0, 'm'},
+      {"schedules", 1, 0, 'n'}, {"time", 1, 0, 't'},   {"timeout", 1, 0, 'T'}, {"seed", 1, 0, 'S'},
+      {"workers", 1, 0, 'w'},   {"save", 1, 0, 'o'},   {"json", 0, 0, 'j'},    {"verbose", 0, 0, 'v'},
+      {"help", 0, 0, 'h'},      {0}};
+  options_t o = {.schedules = 10000, .seed = 1, .timeout = 60, .workers = (int)sysconf(_SC_NPROCESSORS_ONLN)};
+  int c, at;
+  while ((c = getopt_long(argc, argv, "+", longs, &at)) != -1) {
+    const char *name = c == '?' ? "" : longs[at].name;
+    switch (c) {
+      case 'i': o.image = optarg; break;
+      case 'r': o.root = optarg; break;
+      case 'a':
+        if (o.add_count == 64) fail(EXIT_USAGE, "too many --add options");
+        o.add[o.add_count++] = optarg;
+        break;
+      case 's': o.setup = optarg; break;
+      case 'e':
+        if (!strchr(optarg, '=')) fail(EXIT_USAGE, "--env needs NAME=VALUE, not '%s'", optarg);
+        if (o.env_count == 256) fail(EXIT_USAGE, "too many --env options");
+        o.env[o.env_count++] = optarg;
+        break;
+      case 'd': o.dir = optarg; break;
+      case 'u': o.user = optarg; break;
+      case 'm': o.memory = (uint64_t)number(name, optarg, 128) << 20; break;
+      case 'n': o.schedules = (uint64_t)number(name, optarg, 1); break;
+      case 't': o.time = number(name, optarg, 0.001); break;
+      case 'T': o.timeout = number(name, optarg, 0.001); break;
+      case 'S': o.seed = (uint64_t)number(name, optarg, 0); break;
+      case 'w': o.workers = (int)number(name, optarg, 1); break;
+      case 'o': o.save = optarg; break;
+      case 'j': o.json = true; break;
+      case 'v': o.verbose = true; break;
+      case 'h': printf("%s", USAGE); exit(0);
+      default: exit(EXIT_USAGE);
+    }
+  }
+  if (o.workers > 256) o.workers = 256;
+  if (optind >= argc) fail(EXIT_USAGE, "what shall I run? Try 'heisenbox --help'.");
+  o.command = argv + optind;
+  return o;
+}
+
+// ---- the guest image ----
+
+static uint64_t hash_of(const text_t *t) {
+  uint64_t h = 0, w = 0;
+  for (size_t i = 0; i < t->len; i += 8) {
+    memcpy(&w, t->data + i, t->len - i < 8 ? t->len - i : 8);
+    h = mix(h, w);
+  }
+  return h;
+}
+
+static void own_path(char *out, uint32_t size) {
+  *out = 0;
+#ifdef __APPLE__
+  char raw[4096];
+  uint32_t room = sizeof raw;
+  if (!_NSGetExecutablePath(raw, &room) && strlen(raw) < size) {
+    char *real = realpath(raw, NULL);
+    snprintf(out, size, "%s", real ? real : raw);
+    free(real);
+  }
+#else
+  ssize_t len = readlink("/proc/self/exe", out, size - 1);
+  out[len > 0 ? len : 0] = 0;
+#endif
+}
+
+static text_t load_guest(void) {
+  text_t t = {0};
+  char self[4096], path[4200];
+  const char *given = getenv("HEISENBOX_GUEST");
+  if (given) {
+    if (!read_whole_file(given, &t)) fail(EXIT_BROKEN, "cannot read %s (from HEISENBOX_GUEST)", given);
+    return t;
+  }
+  own_path(self, sizeof self);
+  char *slash = strrchr(self, '/');
+  if (slash) *slash = 0;
+  static const char *const places[] = {"guest.img", "build/guest.img", "../lib/heisenbox/guest.img"};
+  for (size_t i = 0; i < sizeof places / sizeof *places; i++) {
+    snprintf(path, sizeof path, "%s/%s", self, places[i]);
+    if (read_whole_file(path, &t)) return t;
+  }
+  fail(EXIT_BROKEN, "guest.img, the Linux system for the box, is not in %s", self);
+}
+
+// ---- filling the box ----
+
+static int run_tool(char *const argv[], text_t *out) {
+  int ends[2];
+  if (pipe(ends)) fail(EXIT_BROKEN, "pipe: %s", strerror(errno));
+  pid_t pid = fork();
+  if (pid < 0) fail(EXIT_BROKEN, "fork: %s", strerror(errno));
+  if (!pid) {
+    dup2(ends[1], 1);
+    close(ends[0]), close(ends[1]);
+    execvp(argv[0], argv);
+    fprintf(stderr, "heisenbox: cannot run %s: %s\n", argv[0], strerror(errno));
+    _exit(127);
+  }
+  close(ends[1]);
+  char part[1 << 16];
+  for (ssize_t got; (got = read(ends[0], part, sizeof part)) > 0;) text_append(out, part, (size_t)got);
+  close(ends[0]);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  return status;
+}
+
+static void add_setting(text_t *config, const char *key, const char *value) {
+  text_append(config, key, strlen(key));
+  text_append(config, "=", 1);
+  text_append(config, value, strlen(value) + 1);
+}
+
+static void add_image(archive_t *a, text_t *config, options_t *o) {
+  text_t id = {0}, tar = {0}, about = {0};
+  char *create[] = {"docker", "create", "--platform", "linux/riscv64", (char *)o->image, "true", NULL};
+  if (run_tool(create, &id) || !id.len) fail(EXIT_BROKEN, "docker has no image %s for linux/riscv64", o->image);
+  id.data[strcspn(id.data, "\n")] = 0;
+  char *export[] = {"docker", "export", id.data, NULL}, *delete[] = {"docker", "rm", id.data, NULL};
+  char *inspect[] = {"docker", "inspect", "--format", "{{.Config.WorkingDir}}\n{{.Config.User}}\n{{range .Config.Env}}{{println .}}{{end}}", id.data, NULL};
+  int failed = run_tool(export, &tar) | run_tool(inspect, &about);
+  text_t ignored = {0};
+  run_tool(delete, &ignored);
+  if (failed || !archive_add_tar(a, tar.data, tar.len)) fail(EXIT_BROKEN, "cannot read the image %s", o->image);
+
+  int line_number = 0;
+  for (char *line = about.data, *end; line && (end = strchr(line, '\n')); line = end + 1, line_number++) {
+    *end = 0;
+    if (line_number == 0 && !o->dir && *line) o->dir = strdup(line);
+    if (line_number == 1 && !o->user && *line) line[strcspn(line, ":")] = 0, o->user = strdup(line);
+    if (line_number >= 2 && *line) add_setting(config, "env", line);
+  }
+  free(id.data), free(tar.data), free(about.data), free(ignored.data);
+}
+
+static void add_root(archive_t *a, const char *path) {
+  struct stat st;
+  if (stat(path, &st)) fail(EXIT_USAGE, "%s: %s", path, strerror(errno));
+  if (S_ISDIR(st.st_mode)) {
+    if (!archive_add_host_path(a, path, "")) fail(EXIT_BROKEN, "cannot read all of %s", path);
+    return;
+  }
+  text_t tar = {0};
+  if (!read_whole_file(path, &tar) || !archive_add_tar(a, tar.data, tar.len)) fail(EXIT_BROKEN, "%s is not a tar file (it must not be compressed)", path);
+  free(tar.data);
+}
+
+static const char *base_of(const char *path) {
+  const char *slash = strrchr(path, '/');
+  return slash ? slash + 1 : path;
+}
+
+// Says what is wrong with a program before the guest has to.
+static void check_program(const char *path, bool has_system) {
+  uint8_t h[64] = {0};
+  FILE *f = fopen(path, "rb");
+  if (!f) fail(EXIT_USAGE, "%s: %s", path, strerror(errno));
+  size_t got = fread(h, 1, sizeof h, f);
+  if (got < 64 || memcmp(h, "\177ELF", 4)) {
+    fclose(f);
+    if (!has_system) fail(EXIT_USAGE, "%s is not a Linux program. For a script, give the box a system with --image.", path);
+    return;
+  }
+  if (h[4] != 2 || h[18] != 243) fail(EXIT_USAGE, "%s is not built for riscv64. See 'Building for the box' in the README.", path);
+  uint64_t table = 0;
+  uint16_t entry, count;
+  memcpy(&table, h + 32, 8), memcpy(&entry, h + 54, 2), memcpy(&count, h + 56, 2);
+  for (uint16_t i = 0; i < count && !has_system; i++) {
+    uint32_t type = 0;
+    if (fseek(f, (long)(table + (uint64_t)i * entry), SEEK_SET) || fread(&type, 4, 1, f) != 1) break;
+    if (type == 3) fail(EXIT_USAGE, "%s is dynamically linked. Link it with -static, or give the box its libraries with --image or --root.", path);
+  }
+  fclose(f);
+}
+
+static void add_host_file(archive_t *a, const char *argument) {
+  char host[4096], guest[4200];
+  const char *colon = strrchr(argument, ':');
+  snprintf(host, sizeof host, "%.*s", (int)(colon ? colon - argument : (long)strlen(argument)), argument);
+  if (colon) snprintf(guest, sizeof guest, "%s", colon + 1);
+  else snprintf(guest, sizeof guest, "/box/%s", base_of(host));
+  if (!archive_add_host_path(a, host, guest)) fail(EXIT_USAGE, "cannot read %s", host);
+}
+
+static text_t fill_box(options_t *o, char **shown) {
+  archive_t a = {0};
+  text_t config = {0}, words = {0};
+  bool has_system = o->image || o->root;
+  if (o->image) add_image(&a, &config, o);
+  if (o->root) add_root(&a, o->root);
+  file_info_t folder = {.mode = S_IFDIR | 0755}, file = {.mode = S_IFREG | 0644};
+  archive_add(&a, ".heisenbox", folder, NULL, 0);
+  archive_add(&a, "box", (file_info_t){.mode = S_IFDIR | 0777}, NULL, 0);
+  for (int i = 0; i < o->add_count; i++) add_host_file(&a, o->add[i]);
+
+  char program[4200];
+  struct stat st;
+  snprintf(program, sizeof program, "%s", o->command[0]);
+  if (!stat(o->command[0], &st) && S_ISREG(st.st_mode) && (!has_system || strncmp(o->command[0], "/", 1))) {
+    check_program(o->command[0], has_system);
+    snprintf(program, sizeof program, "/box/%s", base_of(o->command[0]));
+    if (!archive_add_host_path(&a, o->command[0], program)) fail(EXIT_BROKEN, "cannot read %s", o->command[0]);
+    if (!o->dir) o->dir = "/box";
+  } else if (!has_system) {
+    fail(EXIT_USAGE, "%s does not exist. For a command of a container image, use --image.", o->command[0]);
+  }
+  if (!has_system) add_setting(&config, "env", "PATH=/box:/usr/bin:/bin");
+  add_setting(&config, "env", "HEISENBOX=1");
+  for (int i = 0; i < o->env_count; i++) add_setting(&config, "env", o->env[i]);
+  add_setting(&config, "dir", o->dir ? o->dir : "/");
+  if (o->user) add_setting(&config, "user", o->user);
+  if (o->setup) add_setting(&config, "setup", o->setup);
+  for (char **arg = o->command; *arg; arg++) {
+    add_setting(&config, "arg", arg == o->command ? program : *arg);
+    if (words.len) text_append(&words, " ", 1);
+    text_append(&words, *arg, strlen(*arg));
+  }
+  for (size_t i = 0; i < words.len; i++)
+    if (words.data[i] == '\n') words.data[i] = ' ';
+  *shown = words.data;
+  archive_add(&a, ".heisenbox/config", file, config.data, config.len);
+  archive_finish(&a);
+  free(config.data);
+  return a.bytes;
+}
+
+// ---- starting the box ----
+
+static machine_t *start_box(const world_t *w, const text_t *guest, bool verbose) {
+  machine_t *m = machine_create(w->memory);
+  if (!m) fail(EXIT_BROKEN, "not enough memory for a box of %llu MB", (unsigned long long)(w->memory >> 20));
+  if (verbose) m->echo_fd = 2;
+  machine_config_t config = {.kernel = guest->data, .kernel_size = guest->len, .initrd = w->initrd.data, .initrd_size = w->initrd.len, .seed = w->seed,
+                             .cmdline = verbose ? "earlycon=sbi keep_bootcon rdinit=/.heisenbox/init norandmaps"
+                                                : "earlycon=sbi keep_bootcon rdinit=/.heisenbox/init norandmaps loglevel=3"};
+  if (!machine_boot(m, &config)) fail(EXIT_BROKEN, "the files do not fit into the box; give it more --memory");
+  enum stop_reason reason = machine_run(m, 100000000000ull);
+  if (reason != STOP_START) {
+    const char *output = m->text[TEXT_OUTPUT].data, *console = m->text[TEXT_CONSOLE].data;
+    fprintf(stderr, "%s%s", console ? console : "", output ? output : "");
+    fail(EXIT_BROKEN, reason == STOP_EXIT ? "the box could not be prepared" : "the guest system did not start");
+  }
+  return m;
+}
+
+static uint64_t memory_for(const options_t *o, size_t initrd) {
+  uint64_t least = (256ull << 20) + 3 * (uint64_t)initrd;
+  uint64_t size = o->memory ? o->memory : least > (512ull << 20) ? least : 512ull << 20;
+  return (size + (2 << 20) - 1) & ~((2ull << 20) - 1);
+}
+
+static int terminal_width(void) {
+  struct winsize size;
+  if (ioctl(1, TIOCGWINSZ, &size) || !size.ws_col) return 100;
+  return size.ws_col;
+}
+
+static bool use_color(void) { return isatty(1) && !getenv("NO_COLOR"); }
+
+static void progress(const char *format, ...) {
+  if (!isatty(2)) return;
+  va_list args;
+  va_start(args, format);
+  fprintf(stderr, "\r\033[K");
+  vfprintf(stderr, format, args);
+  va_end(args);
+}
+
+// ---- commands ----
+
+static void print_failure(const story_t *story, const char *headline) {
+  bool color = use_color();
+  printf("%s%s%s\n\n", color ? "\033[1;31m" : "", headline, color ? "\033[0m" : "");
+  story_print(story, stdout, terminal_width() - 4, color);
+}
+
+static int test(options_t *o) {
+  world_t w = {.seed = 1};
+  text_t guest = load_guest();
+  double start = now();
+  w.initrd = fill_box(o, &w.command);
+  w.guest = hash_of(&guest);
+  w.memory = memory_for(o, w.initrd.len);
+  progress("starting the box");
+  machine_t *m = start_box(&w, &guest, o->verbose);
+  box_t b;
+  box_init(&b, m, o->workers);
+  b.time_limit = (uint64_t)(o->timeout * 1e9);
+  double ready = now();
+
+  progress("watching the first runs");
+  explore_profile(&b, 4, o->seed);
+  double watched = now(), next_note = watched;
+  uint64_t done = 0, chunk = (uint64_t)o->workers * 4;
+  outcome_t outcome = {0};
+  bool found = false;
+  while (!found && done < o->schedules && (!o->time || now() - start < o->time)) {
+    if (chunk > o->schedules - done) chunk = o->schedules - done;
+    double before = now();
+    uint64_t at = explore_search(&b, o->seed, done, chunk, &outcome);
+    found = at < done + chunk;
+    done = found ? at : done + chunk;
+    double took = now() - before;
+    if (took < 0.5) chunk *= 2;
+    if (now() > next_note) progress("%llu schedules, %.0f s", (unsigned long long)done, now() - start), next_note = now() + 0.2;
+  }
+  double searched = now();
+
+  story_t *story = NULL;
+  char path[4096] = "", how[80], headline[256];
+  if (found) {
+    progress("schedule %llu fails; looking for the shortest one", (unsigned long long)done);
+    if (!explore_shrink(&b, o->seed, done, &outcome, &w.departures)) fail(EXIT_BROKEN, "the failure did not repeat; this is a bug in heisenbox");
+    story = explain(&b, &w.departures);
+    w.points = b.points;
+    w.instruction_limit = b.instruction_limit;
+    w.time_limit = b.time_limit;
+    snprintf(path, sizeof path, "%s", o->save ? o->save : base_of(o->command[0]));
+    if (!o->save) strncat(path, ".world", sizeof path - strlen(path) - 1);
+    if (!world_save(&w, path)) fail(EXIT_BROKEN, "cannot write %s: %s", path, strerror(errno));
+  }
+  progress("");
+
+  if (o->json) {
+    printf("{\"found\":%s,\"command\":", found ? "true" : "false");
+    json_string(stdout, w.command);
+    printf(",\"schedules\":%llu,\"different\":%llu,\"points\":%u,\"single_switches\":%llu,\"seconds\":{\"start\":%.3f,\"profile\":%.3f,\"search\":%.3f,\"total\":%.3f},\"instructions_per_run\":%llu",
+           (unsigned long long)(found ? done + 1 : done), (unsigned long long)b.paths, b.points.count, (unsigned long long)b.single_count, ready - start,
+           watched - ready, searched - watched, now() - start, (unsigned long long)(b.runs ? b.instructions / b.runs : 0));
+    if (found) {
+      printf(",\"switches\":%u,\"world\":", w.departures.count);
+      json_string(stdout, path);
+      printf(",\"failure\":");
+      story_print_json(story, stdout);
+    }
+    printf("}\n");
+  } else if (found) {
+    outcome_text(&outcome, how, sizeof how);
+    if (!done) {
+      snprintf(headline, sizeof headline, "Fails in the default order already, without a forced switch: %s.", how);
+    } else {
+      snprintf(headline, sizeof headline, "Fails: %s. Found with schedule %llu, after %.1f s. %u %s to make it happen every time:", how,
+               (unsigned long long)done, searched - start, w.departures.count, w.departures.count == 1 ? "decision is enough" : "decisions are needed");
+    }
+    print_failure(story, headline);
+    printf("\n  Run it again: heisenbox replay %s\n", path);
+  } else {
+    uint64_t singles = b.single_count < done ? b.single_count : done - 1;
+    printf("No failure in %llu schedules (%llu of them different), %.1f s.\n", (unsigned long long)done, (unsigned long long)b.paths, now() - start);
+    printf("  %u places where threads may meet; %llu %s with one forced switch there, %llu random schedules with more.\n", b.points.count,
+           (unsigned long long)singles, singles == b.single_count ? "schedules, that is all of them," : "schedules", (unsigned long long)(done - 1 - singles));
+  }
+  if (story) story_free(story);
+  return found ? EXIT_FOUND : 0;
+}
+
+static int replay(options_t *o) {
+  world_t w;
+  text_t guest = load_guest();
+  if (!world_load(&w, o->command[0])) fail(EXIT_USAGE, "%s is not a failure saved by this version of heisenbox", o->command[0]);
+  if (w.guest != hash_of(&guest)) fail(EXIT_BROKEN, "%s was saved with another guest.img", o->command[0]);
+  machine_t *m = start_box(&w, &guest, o->verbose);
+  box_t b;
+  box_init(&b, m, o->workers);
+  b.instruction_limit = w.instruction_limit;
+  b.time_limit = w.time_limit;
+  b.points = w.points;
+  schedule_use_points(&m->schedule, &b.points);
+  story_t *story = explain(&b, &w.departures);
+  bool fails = outcome_fails(&story->outcome);
+  if (o->json) {
+    printf("{\"command\":");
+    json_string(stdout, w.command);
+    printf(",\"failure\":");
+    story_print_json(story, stdout);
+    printf("}\n");
+  } else {
+    char how[80], headline[256];
+    snprintf(headline, sizeof headline, "%s: %s.", w.command, outcome_text(&story->outcome, how, sizeof how));
+    print_failure(story, headline);
+  }
+  story_free(story);
+  return fails ? EXIT_FOUND : 0;
+}
+
+static int run(options_t *o) {
+  world_t w = {.seed = 1};
+  text_t guest = load_guest();
+  w.initrd = fill_box(o, &w.command);
+  w.memory = memory_for(o, w.initrd.len);
+  machine_t *m = start_box(&w, &guest, o->verbose);
+  box_t b;
+  box_init(&b, m, 1);
+  b.time_limit = (uint64_t)(o->timeout * 1e9);
+  double before = now();
+  outcome_t outcome = box_run(&b);
+  double took = now() - before;
+  char how[80];
+  if (m->text[TEXT_OUTPUT].len) fwrite(m->text[TEXT_OUTPUT].data, 1, m->text[TEXT_OUTPUT].len, stdout);
+  fflush(stdout);
+  fprintf(stderr, "heisenbox: %s, %.1f million instructions in %.2f s\n", outcome_text(&outcome, how, sizeof how), (double)outcome.instructions / 1e6, took);
+  return outcome.reason == STOP_EXIT && !(outcome.exit_code & 0x7f) ? (int)(outcome.exit_code >> 8 & 0xff) : EXIT_BROKEN;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "help")) {
+    printf("%s", USAGE);
+    return argc < 2 ? EXIT_USAGE : 0;
+  }
+  if (!strcmp(argv[1], "--version")) {
+    printf("heisenbox " VERSION "\n");
+    return 0;
+  }
+  options_t o = read_options(argc - 1, argv + 1);
+  if (!strcmp(argv[1], "test")) return test(&o);
+  if (!strcmp(argv[1], "replay")) return replay(&o);
+  if (!strcmp(argv[1], "run")) return run(&o);
+  fail(EXIT_USAGE, "there is no command '%s'. Try 'heisenbox --help'.", argv[1]);
+}

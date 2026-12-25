@@ -13,7 +13,9 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/sched.h>
+#include <linux/sched/task_stack.h>
 #include <linux/uaccess.h>
+#include <asm/processor.h>
 #include <asm/sbi.h>
 
 #define EXTENSION 0x09484258
@@ -79,7 +81,7 @@ void heisenbox_exec(void)
 
 void heisenbox_exit(struct task_struct *p, long code)
 {
-	tell(EVENT_EXIT, p, code, 0, 0, 0);
+	tell(EVENT_EXIT, p, code, p->flags & PF_KTHREAD ? 0 : KSTK_EIP(p), 0, 0);
 }
 
 /* Reports programs and libraries as they are mapped, so that addresses can be named. */

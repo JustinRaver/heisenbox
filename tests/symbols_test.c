@@ -1,0 +1,587 @@
+// Checks src/symbols.c on the programs in tests/data, on ELF files put together here for what compilers do not
+// write, and on many damaged copies of both. The argument is the path of tests/data.
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/symbols.h"
+
+static int checks, failures;
+
+#define CHECK(condition, ...)                      \
+  do {                                             \
+    checks++;                                      \
+    if (!(condition)) {                            \
+      failures++;                                  \
+      printf("%s:%d: ", __FILE__, __LINE__);       \
+      printf(__VA_ARGS__);                         \
+      printf("\n");                                \
+    }                                              \
+  } while (0)
+
+typedef struct {
+  uint8_t *data;
+  size_t size;
+} buffer_t;
+
+static bool same(const char *a, const char *b) { return a && b ? !strcmp(a, b) : a == b; }
+static const char *shown(const char *s) { return s ? s : "(null)"; }
+
+static void check_place(symbols_t *s, uint64_t address, const char *function, uint64_t offset, const char *file,
+                        int line) {
+  place_t p;
+  bool found = symbols_place(s, address, &p);
+  CHECK(found == (function || file) && same(p.function, function) && p.function_offset == offset &&
+            same(p.file, file) && p.line == line,
+        "at %#" PRIx64 " expected %s+%" PRIu64 " %s:%d, got %s+%" PRIu64 " %s:%d", address, shown(function), offset,
+        shown(file), line, shown(p.function), p.function_offset, shown(p.file), p.line);
+}
+
+static void check_object(symbols_t *s, uint64_t address, const char *name, uint64_t offset, uint64_t size) {
+  const char *got = NULL;
+  uint64_t got_offset = 0, got_size = 0;
+  bool found = symbols_object(s, address, &got, &got_offset, &got_size);
+  CHECK(found == !!name && same(got, name) && got_offset == offset && got_size == size,
+        "object at %#" PRIx64 " expected %s+%" PRIu64 "/%" PRIu64 ", got %s+%" PRIu64 "/%" PRIu64, address,
+        shown(name), offset, size, shown(got), got_offset, got_size);
+}
+
+static void check_address(symbols_t *s, uint64_t file_offset, bool found, uint64_t expected) {
+  uint64_t address = 0;
+  bool got = symbols_address(s, file_offset, &address);
+  CHECK(got == found && address == expected, "offset %#" PRIx64 " gave %d %#" PRIx64, file_offset, got, address);
+}
+
+static buffer_t load(const char *directory, const char *name) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/%s", directory, name);
+  FILE *f = fopen(path, "rb");
+  if (!f) {
+    printf("cannot read %s\n", path);
+    exit(1);
+  }
+  buffer_t b = {malloc(1 << 16), 0};
+  if (!b.data) exit(1);
+  b.size = fread(b.data, 1, 1 << 16, f);
+  fclose(f);
+  return b;
+}
+
+// ---- the programs in tests/data ----
+
+static void test_shapes(symbols_t *s) {
+  check_place(s, 0x1017b, NULL, 0, NULL, 0);
+  check_place(s, 0x1017c, "square", 0, "/w/shapes.c", 8);
+  check_place(s, 0x10181, "square", 5, "/w/shapes.c", 8);
+  check_place(s, 0x10182, "sum_table", 0, "/w/shapes.c", 10);
+  check_place(s, 0x1018e, "sum_table", 12, "/w/shapes.c", 11);
+  check_place(s, 0x101d3, "sum_table", 0x51, "/w/shapes.c", 15);
+  check_place(s, 0x101d4, "_start", 0, "/w/shapes.c", 17);
+  check_place(s, 0x101fa, "no_size", 0, "/w/shapes.S", 6);
+  check_place(s, 0x101fd, "no_size", 3, "/w/shapes.S", 7);
+  check_place(s, 0x101fe, "weak_name", 0, "/w/shapes.S", 13);
+  check_place(s, 0x10201, "weak_name", 3, "/w/shapes.S", 14);
+  check_place(s, 0x10202, NULL, 0, NULL, 0);
+  check_place(s, 0, NULL, 0, NULL, 0);
+  check_place(s, UINT64_MAX, NULL, 0, NULL, 0);
+
+  check_object(s, 0x10fff, NULL, 0, 0);
+  check_object(s, 0x11000, "counter", 0, 8);
+  check_object(s, 0x11007, "counter", 7, 8);
+  check_object(s, 0x11008, "table", 0, 256);
+  check_object(s, 0x11107, "table", 255, 256);
+  check_object(s, 0x11108, NULL, 0, 0);
+  check_object(s, 0x10208, "hidden", 0, 24);
+  check_object(s, 0x1017c, NULL, 0, 0);
+
+  check_address(s, 0, true, 0x10000);
+  check_address(s, 0x17c, true, 0x1017c);
+  check_address(s, 0x277, true, 0x10277);
+  check_address(s, 0x278, false, 0);
+  check_address(s, 0x1000, true, 0x11000);
+  check_address(s, 0x1007, true, 0x11007);
+  check_address(s, 0x1008, false, 0);
+}
+
+static void test_dwarf4(symbols_t *s) {
+  check_place(s, 0x1017b, NULL, 0, NULL, 0);
+  // Version 4 does not record the compilation directory in the line table.
+  check_place(s, 0x1017c, "fill", 0, "old.c", 9);
+  check_place(s, 0x1018c, "fill", 16, "old.c", 10);
+  check_place(s, 0x1019b, "fill", 31, "old.c", 12);
+  check_place(s, 0x1019c, "_start", 0, "old.c", 14);
+  check_place(s, 0x101a7, "_start", 11, "old.c", 16);
+  check_place(s, 0x101a8, NULL, 0, NULL, 0);
+  check_object(s, 0x1101f, "results", 31, 32);
+  check_object(s, 0x11020, NULL, 0, 0);
+}
+
+static void test_cpp(symbols_t *s) {
+  check_place(s, 0x1017c, "outer::inner::helper", 0, "/w/nested.cpp", 37);
+  check_place(s, 0x10182, "outer::inner::Box::Box", 0, "/w/nested.cpp", 16);
+  check_place(s, 0x10194, "outer::inner::Box::~Box", 0, "/w/nested.cpp", 21);
+  check_place(s, 0x101a4, "outer::inner::Box::get", 0, "/w/nested.cpp", 26);
+  check_place(s, 0x101a8, "_start", 0, "/w/nested.cpp", 47);
+  check_place(s, 0x101fa, "outer::inner::Holder<...>::twice", 0, "/w/nested.cpp", 32);
+  check_place(s, 0x10208, "largest<...>", 8, "/w/nested.cpp", 45);
+  check_place(s, 0x1020e, NULL, 0, NULL, 0);
+  check_object(s, 0x11002, "outer::inner::Box::live", 2, 4);
+}
+
+static void test_pie(symbols_t *s) {
+  check_place(s, 0x279, NULL, 0, NULL, 0);
+  check_place(s, 0x27a, "largest_value", 0, "/w/pie.c", 6);
+  check_place(s, 0x2a7, "largest_value", 45, "/w/pie.c", 9);
+  check_place(s, 0x2a8, "_start", 0, "/w/pie.c", 11);
+  check_place(s, 0x2bd, "_start", 21, "/w/pie.c", 13);
+  check_place(s, 0x2be, NULL, 0, NULL, 0);
+  check_object(s, 0x200c, "values", 12, 64);
+  check_address(s, 0x27a, true, 0x27a);
+  check_address(s, 0xef8, true, 0x1ef8);
+  check_address(s, 0xef7, false, 0);
+}
+
+// ---- ELF files put together here ----
+
+typedef struct {
+  uint8_t data[1 << 15];
+  size_t size;
+} writer_t;
+
+static void put(writer_t *w, uint64_t value, unsigned width) {
+  for (unsigned i = 0; i < width; i++) w->data[w->size++] = i < 8 ? (uint8_t)(value >> 8 * i) : 0;
+}
+
+static void put_bytes(writer_t *w, const void *data, size_t size) {
+  memcpy(w->data + w->size, data, size);
+  w->size += size;
+}
+
+#define BYTES(w, ...) put_bytes((w), (const uint8_t[]){__VA_ARGS__}, sizeof(const uint8_t[]){__VA_ARGS__})
+#define STRINGS(w, literal) put_bytes((w), literal, sizeof literal)
+
+static void set(writer_t *w, size_t at, uint64_t value, unsigned width) {
+  for (unsigned i = 0; i < width; i++) w->data[at + i] = (uint8_t)(value >> 8 * i);
+}
+
+typedef struct {
+  const char *name;
+  uint64_t address, size;
+  uint8_t info;  // binding and type
+  uint16_t section;
+} symbol_t;
+
+enum { LOCAL_FUNC = 0x02, GLOBAL_FUNC = 0x12, WEAK_FUNC = 0x22, GLOBAL_OBJECT = 0x11, GLOBAL_IFUNC = 0x1a };
+
+typedef struct {
+  const symbol_t *symbols;
+  size_t symbol_count;
+  uint32_t symbol_section_type;  // SHT_SYMTAB or SHT_DYNSYM
+  const writer_t *lines, *strings, *line_strings;
+  uint64_t debug_flags;
+} program_t;
+
+// Sections: nothing, .text at 0x1000 of 0x1000 bytes, symbols, their names, the debug sections, the section names.
+static void build(writer_t *w, const program_t *p) {
+  static writer_t names, symbols;
+  names.size = symbols.size = 0;
+  put(&names, 0, 1);
+  put(&symbols, 0, 24);
+  for (size_t i = 0; i < p->symbol_count; i++) {
+    const symbol_t *s = &p->symbols[i];
+    put(&symbols, names.size, 4);
+    put(&symbols, s->info, 1);
+    put(&symbols, 0, 1);
+    put(&symbols, s->section, 2);
+    put(&symbols, s->address, 8);
+    put(&symbols, s->size, 8);
+    put_bytes(&names, s->name, strlen(s->name) + 1);
+  }
+  static const char section_names[] = "\0.text\0.symtab\0.strtab\0.debug_line\0.debug_str\0.debug_line_str\0.shstrtab";
+  const writer_t empty = {0};
+  const writer_t *contents[] = {NULL, NULL, &symbols, &names, p->lines ? p->lines : &empty,
+                                p->strings ? p->strings : &empty, p->line_strings ? p->line_strings : &empty, NULL};
+  uint64_t offsets[8] = {0}, sizes[8] = {0};
+  w->size = 0;
+  STRINGS(w, "\177ELF\2\1\1");
+  while (w->size < 64) put(w, 0, 1);
+  for (int i = 2; i < 7; i++) {
+    offsets[i] = w->size;
+    sizes[i] = contents[i]->size;
+    put_bytes(w, contents[i]->data, contents[i]->size);
+  }
+  offsets[7] = w->size;
+  sizes[7] = sizeof section_names;
+  put_bytes(w, section_names, sizeof section_names);
+  set(w, 40, w->size, 8);
+  set(w, 58, 64, 2);
+  set(w, 60, 8, 2);
+  set(w, 62, 7, 2);
+  const uint32_t name_offsets[] = {0, 1, 7, 15, 23, 35, 46, 62};
+  const uint32_t types[] = {0, 1, p->symbol_section_type, 3, 1, 1, 1, 3};
+  for (int i = 0; i < 8; i++) {
+    put(w, name_offsets[i], 4);
+    put(w, types[i], 4);
+    put(w, i == 1 ? 6 : i >= 4 && i < 7 ? p->debug_flags : 0, 8);
+    put(w, i == 1 ? 0x1000 : 0, 8);
+    put(w, offsets[i], 8);
+    put(w, i == 1 ? 0x1000 : sizes[i], 8);
+    put(w, i == 2 ? 3 : 0, 4);
+    put(w, 0, 4);
+    put(w, 1, 8);
+    put(w, i == 2 ? 24 : 0, 8);
+  }
+}
+
+// Starts a unit of a line program and returns where its length goes.
+static size_t begin_unit(writer_t *w, uint16_t version, size_t *header_length) {
+  size_t length = w->size;
+  put(w, 0, 4);
+  put(w, version, 2);
+  if (version >= 5) BYTES(w, 8, 0);
+  *header_length = w->size;
+  put(w, 0, 4);
+  put(w, 2, 1);  // smallest instruction
+  if (version >= 4) put(w, 1, 1);
+  // is_stmt, line base -3, line range 12, 14 standard opcodes of which the last one is unknown and has 2 operands
+  BYTES(w, 1, 0xfd, 12, 14, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 2);
+  return length;
+}
+
+static void end_header(writer_t *w, size_t header_length) { set(w, header_length, w->size - header_length - 4, 4); }
+static void end_unit(writer_t *w, size_t length) { set(w, length, w->size - length - 4, 4); }
+
+static void set_address(writer_t *w, uint64_t address) {
+  BYTES(w, 0, 9, 2);
+  put(w, address, 8);
+}
+
+#define END_SEQUENCE(w) BYTES(w, 0, 1, 1)
+// A row `operations` instructions further and `lines` (-3 to 8) lines further.
+#define SPECIAL(w, operations, lines) BYTES(w, (uint8_t)(14 + (operations) * 12 + (lines) + 3))
+
+static void old_unit(writer_t *w, uint16_t version) {
+  size_t header, unit = begin_unit(w, version, &header);
+  STRINGS(w, "sub");
+  STRINGS(w, "/abs");
+  put(w, 0, 1);
+  STRINGS(w, "main.c");
+  BYTES(w, 0, 0, 0);
+  STRINGS(w, "one.h");
+  BYTES(w, 1, 0, 0);
+  STRINGS(w, "two.h");
+  BYTES(w, 2, 0, 0);
+  STRINGS(w, "/root/three.h");
+  BYTES(w, 1, 0, 0);
+  put(w, 0, 1);
+  end_header(w, header);
+
+  set_address(w, 0x1100);
+  SPECIAL(w, 0, 0);           // 0x1100 main.c:1
+  BYTES(w, 4, 2, 3, 9, 1);    // file 2, line += 9, copy at the same address: the later row counts
+  BYTES(w, 13, 0x81, 1, 5);   // unknown standard opcode
+  BYTES(w, 0, 3, 0x80, 1, 2); // unknown extended opcode
+  BYTES(w, 2, 2);             // 0x1104
+  BYTES(w, 4, 3, 1);          // two.h:10
+  BYTES(w, 8);                // const_add_pc: (255 - 14) / 12 = 20 instructions, 0x112c
+  BYTES(w, 4, 4, 1);          // three.h:10
+  BYTES(w, 9, 3, 0);          // fixed_advance_pc 3, 0x112f
+  BYTES(w, 3, 0x76, 1);       // line 0
+  SPECIAL(w, 1, 0);           // 0x1131, still line 0
+  BYTES(w, 0, 11, 3);         // define_file
+  STRINGS(w, "late.h");
+  BYTES(w, 1, 0, 0);
+  BYTES(w, 4, 5, 3, 20);
+  SPECIAL(w, 1, 0);           // 0x1133 late.h:20
+  BYTES(w, 4, 99);
+  SPECIAL(w, 1, 0);           // 0x1135: a file that does not exist
+  BYTES(w, 2, 1);
+  END_SEQUENCE(w);            // 0x1137
+
+  set_address(w, 0);          // removed by the linker
+  SPECIAL(w, 0, 0);
+  BYTES(w, 2, 0x80, 0x40);
+  END_SEQUENCE(w);
+
+  set_address(w, 0x1300);     // never ends
+  SPECIAL(w, 0, 0);
+  end_unit(w, unit);
+}
+
+static void new_unit(writer_t *w) {
+  size_t header, unit = begin_unit(w, 5, &header);
+  BYTES(w, 1, 1, 0x1f, 3);  // directories: line_strp
+  put(w, 0, 4);
+  put(w, 6, 4);
+  put(w, 12, 4);
+  BYTES(w, 5, 1, 0x0e, 2, 0x0b, 3, 0x0f, 4, 0x09, 5, 0x1e, 4);  // path strp, data1, udata, block, data16
+  const uint32_t paths[] = {0, 4, 8, 4};
+  const uint8_t directories[] = {0, 1, 2, 0};
+  for (int i = 0; i < 4; i++) {
+    put(w, paths[i], 4);
+    put(w, directories[i], 1);
+    BYTES(w, 0x85, 1, 2, 7, 7);
+    put(w, 0, 16);
+  }
+  end_header(w, header);
+  set_address(w, 0x1400);
+  BYTES(w, 4, 0);
+  SPECIAL(w, 0, 0);  // file 0
+  BYTES(w, 4, 1);
+  SPECIAL(w, 1, 1);
+  BYTES(w, 4, 2);
+  SPECIAL(w, 1, 1);
+  BYTES(w, 4, 4);
+  SPECIAL(w, 1, 1);  // no such file
+  BYTES(w, 2, 1);
+  END_SEQUENCE(w);
+  end_unit(w, unit);
+}
+
+static const symbol_t plain_symbols[] = {
+    {"$x", 0x1100, 0, LOCAL_FUNC, 1},
+    {"$d", 0x1100, 0, 0x00, 1},
+    {"$xrv64i2p1", 0x1180, 0, LOCAL_FUNC, 1},
+    {"", 0x1190, 4, GLOBAL_FUNC, 1},
+    {"local_alias", 0x1100, 0x20, LOCAL_FUNC, 1},
+    {"global_alias", 0x1100, 0, GLOBAL_FUNC, 1},
+    {"resolver", 0x1200, 0, GLOBAL_IFUNC, 1},
+    {"after_resolver", 0x1240, 8, WEAK_FUNC, 1},
+    {"last", 0x1f00, 0, LOCAL_FUNC, 1},
+    {"undefined", 0x1800, 16, GLOBAL_FUNC, 0},
+    {"outside", 0x1000, 0x100, GLOBAL_OBJECT, 1},
+    {"inside", 0x1010, 0x10, GLOBAL_OBJECT, 1},
+    {"empty", 0x2000, 0, GLOBAL_OBJECT, 1},
+};
+
+static void line_programs(writer_t *lines, writer_t *strings, writer_t *line_strings) {
+  lines->size = strings->size = line_strings->size = 0;
+  old_unit(lines, 2);
+  put(lines, 0xffffffff, 4);  // a 64-bit unit
+  put(lines, 6, 8);
+  BYTES(lines, 1, 2, 3, 4, 5, 6);
+  old_unit(lines, 7);  // an unknown version
+  new_unit(lines);
+  STRINGS(line_strings, "/comp");
+  STRINGS(line_strings, "rel_d");
+  STRINGS(line_strings, "/sys");
+  STRINGS(strings, "a.c");
+  STRINGS(strings, "b.h");
+  STRINGS(strings, "c.h");
+}
+
+static void test_made_programs(writer_t *elf) {
+  static writer_t lines, strings, line_strings;
+  line_programs(&lines, &strings, &line_strings);
+  program_t program = {plain_symbols, sizeof plain_symbols / sizeof *plain_symbols, 2, &lines, &strings,
+                       &line_strings, 0};
+  build(elf, &program);
+  symbols_t *s = symbols_open(elf->data, elf->size);
+  CHECK(s, "open failed");
+  if (!s) return;
+  check_place(s, 0x10ff, NULL, 0, NULL, 0);
+  check_place(s, 0x1100, "global_alias", 0, "sub/one.h", 10);
+  check_place(s, 0x1103, "global_alias", 3, "sub/one.h", 10);
+  check_place(s, 0x1104, "global_alias", 4, "/abs/two.h", 10);
+  check_place(s, 0x1120, NULL, 0, "/abs/two.h", 10);
+  check_place(s, 0x112c, NULL, 0, "/root/three.h", 10);
+  check_place(s, 0x112f, NULL, 0, NULL, 0);
+  check_place(s, 0x1132, NULL, 0, NULL, 0);
+  check_place(s, 0x1133, NULL, 0, "sub/late.h", 20);
+  check_place(s, 0x1135, NULL, 0, NULL, 0);
+  check_place(s, 0x1137, NULL, 0, NULL, 0);
+  check_place(s, 0x1190, NULL, 0, NULL, 0);
+  check_place(s, 0x1200, "resolver", 0, NULL, 0);
+  check_place(s, 0x123f, "resolver", 0x3f, NULL, 0);
+  check_place(s, 0x1240, "after_resolver", 0, NULL, 0);
+  check_place(s, 0x1248, NULL, 0, NULL, 0);
+  check_place(s, 0x1300, NULL, 0, NULL, 0);
+  check_place(s, 0x1400, NULL, 0, "/comp/a.c", 1);
+  check_place(s, 0x1402, NULL, 0, "/comp/rel_d/b.h", 2);
+  check_place(s, 0x1404, NULL, 0, "/sys/c.h", 3);
+  check_place(s, 0x1406, NULL, 0, NULL, 0);
+  check_place(s, 0x1800, NULL, 0, NULL, 0);
+  check_place(s, 0x1fff, "last", 0xff, NULL, 0);
+  check_place(s, 0x2000, NULL, 0, NULL, 0);
+  check_place(s, 0, NULL, 0, NULL, 0);
+  check_object(s, 0x1012, "inside", 2, 16);
+  check_object(s, 0x1020, "outside", 0x20, 0x100);
+  check_object(s, 0x2000, NULL, 0, 0);
+  check_address(s, 0, false, 0);
+  symbols_close(s);
+
+  program.symbol_section_type = 11;  // only .dynsym
+  program.debug_flags = 0x800;       // compressed debug sections
+  build(elf, &program);
+  s = symbols_open(elf->data, elf->size);
+  CHECK(s, "open failed");
+  if (!s) return;
+  check_place(s, 0x1100, "global_alias", 0, NULL, 0);
+  check_place(s, 0x1400, NULL, 0, NULL, 0);
+  symbols_close(s);
+}
+
+static const struct {
+  const char *raw, *expected;  // null where the name stays as it is
+} names[] = {
+    {"plain", NULL},
+    {"_ZN5outer5inner3BoxC1Ei", "outer::inner::Box::Box"},
+    {"_ZN5outer3BoxD0Ev", "outer::Box::~Box"},
+    {"_ZNK5outer3Box3getEv", "outer::Box::get"},
+    {"_ZNVKR1a1bEv", "a::b"},
+    {"_ZNSt6vectorIiSaIiEE9push_backERKi", "std::vector<...>::push_back"},
+    {"_ZNSt3__16vectorIN2ns1TENS_9allocatorIS2_EEE5clearEv", "std::__1::vector<...>::clear"},
+    {"_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6appendEPKc",
+     "std::__cxx11::basic_string<...>::append"},
+    {"_ZN3FooB5cxx113barEv", "Foo::bar"},
+    {"_ZN3BoxIiEC2Ev", "Box<...>::Box"},
+    {"_ZSt4sortIPiEvT_S1_", "std::sort<...>"},
+    {"_ZL6helperi", "helper"},
+    {"_ZN12_GLOBAL__N_1L5countE", "(anonymous namespace)::count"},
+    {"_ZN2ns3fooEv.cold", "ns::foo"},
+    {"_Z3fooILi3ELb1EEvv", "foo<...>"},
+    {"_Z3fooIFviEPA4_iM1SKFvvEEvv", "foo<...>"},
+    {"_Z3fooIJidEEvDpT_", "foo<...>"},
+    {"_Z3fooIN1a1bIT_EEDnEvv", "foo<...>"},
+    {"_ZN4core3fmt5write17h0123456789abcdefE", "core::fmt::write"},
+    {"_ZN4core3ptr42drop_in_place$LT$alloc..string..String$GT$17h0123456789abcdefE",
+     "core::ptr::drop_in_place<alloc::string::String>"},
+    {"_ZN45_$LT$foo..Bar$u20$as$u20$core..fmt..Debug$GT$3fmt17h0123456789abcdefE",
+     "<foo::Bar as core::fmt::Debug>::fmt"},
+    {"_ZN3a$Z17h0123456789abcdefE", NULL},
+    {"_ZN1AplERKS_", NULL},
+    {"_ZZ4mainE5count", NULL},
+    {"_ZTV3Box", NULL},
+    {"_Z3fooIXadL_Z1aEEEvv", NULL},
+    {"_Z", NULL},
+    {"_ZN", NULL},
+    {"_ZNE", NULL},
+    {"_ZN3abc", NULL},
+    {"_ZN3fooC1E3barE", "foo::foo"},  // what follows the name is its parameters
+    {"_Z9ab", NULL},
+    {"_Z99999999999999999999ab", NULL},
+    {"_Z1aI", NULL},
+    {"_Z1aIL", NULL},
+    {"_Z1aIPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPiEvv", NULL},
+    {"_Z1aIJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJiEvv", NULL},
+};
+enum { NAMES = sizeof names / sizeof *names };
+
+static void build_names(writer_t *elf) {
+  static symbol_t symbols[NAMES];
+  for (int i = 0; i < NAMES; i++) symbols[i] = (symbol_t){names[i].raw, 0x1000 + 16u * (unsigned)i, 16, GLOBAL_FUNC, 1};
+  build(elf, &(program_t){.symbols = symbols, .symbol_count = NAMES, .symbol_section_type = 2});
+}
+
+static void test_names(writer_t *elf) {
+  build_names(elf);
+  symbols_t *s = symbols_open(elf->data, elf->size);
+  CHECK(s, "open failed");
+  if (!s) return;
+  for (int i = 0; i < NAMES; i++)
+    check_place(s, 0x1000 + 16u * (unsigned)i, names[i].expected ? names[i].expected : names[i].raw, 0, NULL, 0);
+  symbols_close(s);
+}
+
+// ---- damaged files ----
+
+static uint64_t state = 1;
+static uint64_t next(void) {
+  uint64_t z = state += 0x9e3779b97f4a7c15ull;
+  z = (z ^ z >> 30) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ z >> 27) * 0x94d049bb133111ebull;
+  return z ^ z >> 31;
+}
+
+static size_t touched;  // keeps the reads of names from being left out
+
+static void look_up(const uint8_t *data, size_t size) {
+  symbols_t *s = symbols_open(data, size);
+  if (!s) return;
+  const uint64_t starts[] = {0x270, 0x1000, 0x1100, 0x1400, 0x10170, 0x101f0, 0x11000, 0};
+  for (int i = 0; i < 64; i++) {
+    uint64_t address = starts[i % 8] + next() % 0x140, offset, extent;
+    place_t p;
+    if (symbols_place(s, address, &p)) touched += strlen(p.function ? p.function : p.file);
+    const char *name;
+    if (symbols_object(s, address, &name, &offset, &extent)) touched += strlen(name);
+    if (symbols_address(s, next() % (size + 1), &offset)) touched++;
+  }
+  symbols_close(s);
+}
+
+static void damage(uint8_t *data, size_t size) {
+  uint64_t table = 0, sections = 0;
+  if (size >= 64) {
+    for (int i = 7; i >= 0; i--) table = table << 8 | data[40 + i];
+    sections = (uint64_t)data[60] | (uint64_t)data[61] << 8;
+  }
+  const uint64_t lengths[] = {0, 1, 0x7f, 0xff, 0xffff, 0xfffffff0u, 0xffffffffu, size, size - 1, UINT64_MAX};
+  for (int changes = 1 + (int)(next() % 8); changes > 0; changes--) {
+    unsigned width = 1u << (next() % 4);
+    uint64_t value = next() % 3 ? lengths[next() % 10] : next(), at = next() % size;
+    int kind = (int)(next() % 4);
+    if (kind == 0) {
+      data[at] ^= (uint8_t)(1u << (next() % 8));
+      continue;
+    }
+    // Mostly into the headers, where the offsets and lengths are.
+    if (kind == 2 && sections && table < size) at = table + next() % (sections * 64);
+    if (kind == 3) at = next() % 0x200 % size;
+    for (unsigned i = 0; i < width && at < size && i < size - at; i++) data[at + i] = (uint8_t)(value >> 8 * i);
+  }
+}
+
+static void test_damaged(const uint8_t *data, size_t size, int variants) {
+  for (int i = 0; i < variants; i++) {
+    size_t length = next() % 8 ? size : next() % size;
+    // A copy of exactly that length, so that the sanitizer sees any read beyond it.
+    uint8_t *copy = malloc(length ? length : 1);
+    if (!copy) exit(1);
+    memcpy(copy, data, length);
+    if (length) damage(copy, length);
+    look_up(copy, length);
+    free(copy);
+  }
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2) {
+    fprintf(stderr, "usage: %s tests/data\n", argv[0]);
+    return 2;
+  }
+  const struct {
+    const char *name;
+    void (*test)(symbols_t *);
+  } programs[] = {{"shapes.elf", test_shapes}, {"dwarf4.elf", test_dwarf4}, {"cpp.elf", test_cpp},
+                  {"pie.elf", test_pie}};
+  for (int i = 0; i < 4; i++) {
+    buffer_t file = load(argv[1], programs[i].name);
+    symbols_t *s = symbols_open(file.data, file.size);
+    CHECK(s, "cannot open %s", programs[i].name);
+    if (s) programs[i].test(s);
+    symbols_close(s);
+    test_damaged(file.data, file.size, 4000);
+    free(file.data);
+  }
+
+  static writer_t elf;
+  CHECK(!symbols_open("\177ELF\1\1", 6), "a short file was opened");
+  static const uint8_t wrong[64] = {0x7f, 'E', 'L', 'F', 1, 1};
+  CHECK(!symbols_open(wrong, sizeof wrong), "a 32-bit file was opened");
+  CHECK(!symbols_open(NULL, 0), "nothing was opened");
+  test_made_programs(&elf);
+  static writer_t lines, strings, line_strings;
+  line_programs(&lines, &strings, &line_strings);
+  build(&elf, &(program_t){plain_symbols, sizeof plain_symbols / sizeof *plain_symbols, 2, &lines, &strings,
+                           &line_strings, 0});
+  test_damaged(elf.data, elf.size, 8000);
+  test_names(&elf);
+  build_names(&elf);
+  test_damaged(elf.data, elf.size, 4000);
+
+  CHECK(touched, "the damaged files gave nothing to read");
+  printf("symbols: %d checks, %d failed, 28000 damaged files\n", checks, failures);
+  return failures ? 1 : 0;
+}

@@ -1,0 +1,216 @@
+#include "archive.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "map.h"
+
+bool read_whole_file(const char *path, text_t *out) {
+  char part[1 << 16];
+  FILE *f = fopen(path, "rb");
+  if (!f) return false;
+  for (size_t got; (got = fread(part, 1, sizeof part, f)) > 0;) text_append(out, part, got);
+  bool ok = !ferror(f);
+  fclose(f);
+  return ok;
+}
+
+// ---- writing cpio ----
+
+static void pad(archive_t *a) {
+  while (a->bytes.len % 4) text_append(&a->bytes, "", 1);
+}
+
+void archive_add(archive_t *a, const char *path, file_info_t info, const void *data, size_t size) {
+  char header[111];
+  while (*path == '/') path++;
+  snprintf(header, sizeof header, "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x", ++a->entries, info.mode,
+           info.uid, info.gid, 1, 0, (unsigned)size, 0, 0, info.major, info.minor, (unsigned)strlen(path) + 1, 0);
+  text_append(&a->bytes, header, 110);
+  text_append(&a->bytes, path, strlen(path) + 1);
+  pad(a);
+  text_append(&a->bytes, data, size);
+  pad(a);
+}
+
+void archive_finish(archive_t *a) { archive_add(a, "TRAILER!!!", (file_info_t){0}, NULL, 0); }
+
+// ---- reading tar ----
+
+enum { BLOCK = 512 };
+
+static uint64_t tar_number(const char *field, size_t len) {
+  uint64_t v = 0;
+  if (field[0] & 0x80) {  // GNU's binary form, for large files
+    for (size_t i = 1; i < len; i++) v = v << 8 | (uint8_t)field[i];
+    return v;
+  }
+  for (size_t i = 0; i < len && field[i]; i++)
+    if (field[i] >= '0' && field[i] <= '7') v = v * 8 + (uint64_t)(field[i] - '0');
+  return v;
+}
+
+static char *copy_text(const char *from, size_t most) {
+  size_t len = strnlen(from, most);
+  char *s = malloc(len + 1);
+  if (!s) abort();
+  memcpy(s, from, len);
+  s[len] = 0;
+  return s;
+}
+
+// Records of a "pax" header look like "27 path=some/very/long/name\n".
+static void read_pax(const char *data, size_t size, char **path, char **link, uint64_t *length, bool *has_length) {
+  for (size_t at = 0; at < size;) {
+    char *end;
+    size_t len = strtoul(data + at, &end, 10);
+    const char *stop = data + at + len, *equals = memchr(end, '=', (size_t)(data + size - end));
+    if (!len || at + len > size || *end != ' ' || !equals || equals >= stop) return;
+    const char *key = end + 1, *value = equals + 1;
+    size_t key_len = (size_t)(equals - key), value_len = (size_t)(stop - 1 - value);
+    if (key_len == 4 && !memcmp(key, "path", 4)) free(*path), *path = copy_text(value, value_len);
+    if (key_len == 8 && !memcmp(key, "linkpath", 8)) free(*link), *link = copy_text(value, value_len);
+    if (key_len == 4 && !memcmp(key, "size", 4)) *length = strtoull(value, NULL, 10), *has_length = true;
+    at += len;
+  }
+}
+
+static uint64_t path_hash(const char *path) {
+  uint64_t h = 1;
+  while (*path == '/' || (path[0] == '.' && path[1] == '/')) path += *path == '/' ? 1 : 2;
+  for (; *path; path++) h = mix(h, (uint8_t)*path);
+  return h;
+}
+
+bool archive_add_tar(archive_t *a, const char *data, size_t size) {
+  map_t files = {0};  // where the header of each regular file is, in blocks, for hard links
+  char *path = NULL, *link = NULL;
+  uint64_t length = 0;
+  bool has_length = false, ok = true;
+  for (size_t at = 0; at + BLOCK <= size && data[at];) {
+    const char *h = data + at;
+    if (memcmp(h + 257, "ustar", 5)) {
+      ok = false;
+      break;
+    }
+    if (!has_length) length = tar_number(h + 124, 12);
+    char type = h[156];
+    const char *body = h + BLOCK;
+    if (length > size - at - BLOCK) {
+      ok = false;
+      break;
+    }
+    size_t next = at + BLOCK + (length + BLOCK - 1) / BLOCK * BLOCK;
+    if (type == 'x') {
+      has_length = false;
+      read_pax(body, length, &path, &link, &length, &has_length);
+      at = next;
+      continue;
+    }
+    if (type == 'L' || type == 'K') {
+      char **to = type == 'L' ? &path : &link;
+      free(*to);
+      *to = copy_text(body, length);
+      at = next;
+      continue;
+    }
+    if (type != 'g') {
+      if (!path) {
+        char *prefix = copy_text(h + 345, 155), *name = copy_text(h, 100);
+        bool joined = *prefix && !memcmp(h + 257, "ustar\0", 6);
+        size_t room = strlen(prefix) + strlen(name) + 2;
+        path = malloc(room);
+        if (!path) abort();
+        snprintf(path, room, "%s%s%s", joined ? prefix : "", joined ? "/" : "", name);
+        free(prefix);
+        free(name);
+      }
+      if (!link) link = copy_text(h + 157, 100);
+      file_info_t info = {.mode = (uint32_t)tar_number(h + 100, 8) & 07777, .uid = (uint32_t)tar_number(h + 108, 8),
+                          .gid = (uint32_t)tar_number(h + 116, 8), .major = (uint32_t)tar_number(h + 329, 8),
+                          .minor = (uint32_t)tar_number(h + 337, 8)};
+      size_t len = strlen(path);
+      while (len > 1 && path[len - 1] == '/') path[--len] = 0;
+      const char *name = path;
+      while (name[0] == '.' && name[1] == '/') name += 2;
+      if (type == '1') {  // a hard link becomes a copy
+        uint32_t *block = map_get(&files, path_hash(link));
+        if (block) {
+          const char *original = data + (size_t)*block * BLOCK;
+          info.mode |= S_IFREG;
+          archive_add(a, name, info, original + BLOCK, tar_number(original + 124, 12));
+        }
+      } else if (type == '0' || type == 0) {
+        info.mode |= S_IFREG;
+        *map_put(&files, path_hash(name)) = (uint32_t)(at / BLOCK);
+        archive_add(a, name, info, body, length);
+      } else if (type == '2') {
+        info.mode |= S_IFLNK;
+        archive_add(a, name, info, link, strlen(link));
+      } else if (type == '5') {
+        info.mode |= S_IFDIR;
+        if (strcmp(name, ".") && *name) archive_add(a, name, info, NULL, 0);
+      } else if (type == '3' || type == '4' || type == '6') {
+        info.mode |= type == '3' ? S_IFCHR : type == '4' ? S_IFBLK : S_IFIFO;
+        archive_add(a, name, info, NULL, 0);
+      }
+    }
+    free(path), free(link);
+    path = link = NULL;
+    has_length = false;
+    at = next;
+  }
+  free(path), free(link);
+  free(files.entries);
+  return ok;
+}
+
+// ---- files of the host ----
+
+static int by_name(const struct dirent **a, const struct dirent **b) { return strcmp((*a)->d_name, (*b)->d_name); }
+
+static bool add_directory(archive_t *a, const char *host, const char *guest) {
+  struct dirent **list;
+  int n = scandir(host, &list, NULL, by_name);  // sorted, so that the box is the same every time
+  bool ok = n >= 0;
+  for (int i = 0; i < n; i++) {
+    const char *name = list[i]->d_name;
+    if (strcmp(name, ".") && strcmp(name, "..")) {
+      char from[4096], to[4096];
+      snprintf(from, sizeof from, "%s/%s", host, name);
+      snprintf(to, sizeof to, "%s/%s", guest, name);
+      ok &= archive_add_host_path(a, from, to);
+    }
+    free(list[i]);
+  }
+  if (n >= 0) free(list);
+  return ok;
+}
+
+bool archive_add_host_path(archive_t *a, const char *host, const char *guest) {
+  struct stat st;
+  if (lstat(host, &st)) return false;
+  file_info_t info = {.mode = st.st_mode & (S_IFMT | 07777)};  // everything belongs to root in there
+  if (S_ISDIR(st.st_mode)) {
+    archive_add(a, guest, info, NULL, 0);
+    return add_directory(a, host, guest);
+  }
+  if (S_ISLNK(st.st_mode)) {
+    char target[4096];
+    ssize_t len = readlink(host, target, sizeof target);
+    if (len < 0) return false;
+    info.mode = S_IFLNK | 0777;
+    archive_add(a, guest, info, target, (size_t)len);
+    return true;
+  }
+  if (!S_ISREG(st.st_mode)) return true;  // sockets and the like have no meaning in there
+  text_t body = {0};
+  bool ok = read_whole_file(host, &body);
+  if (ok) archive_add(a, guest, info, body.data, body.len);
+  free(body.data);
+  return ok;
+}

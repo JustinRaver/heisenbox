@@ -49,7 +49,7 @@ void schedule_init(schedule_t *s) {
   s->last = NOBODY;
 }
 
-// Forgets all counts. To be called while no run is under way.
+// Forgets all counts. To be called while no run is under way; decoded code has to be flushed.
 void schedule_use_points(schedule_t *s, const points_t *points) {
   size_t size = s->points ? (size_t)MAX_THREADS * s->points->count * sizeof *s->hits : 0;
   if (size) munmap(s->hits, size);
@@ -68,7 +68,8 @@ void schedule_use_points(schedule_t *s, const points_t *points) {
 
 static void begin(schedule_t *s, enum mode mode) {
   s->mode = mode;
-  s->log_count = s->choices = s->switches = 0;
+  s->log_count = s->choices = s->switches = s->endings = 0;
+  s->path = 0;
   if (s->points) memset(s->armed, 0, s->points->count * sizeof *s->armed);
 }
 
@@ -115,12 +116,6 @@ thread_t *schedule_find(schedule_t *s, uint64_t task) {
   return at && *at ? &s->threads[*at - 1] : NULL;
 }
 
-uint32_t schedule_index(const schedule_t *s, uint32_t name) {
-  for (uint32_t i = 0; i < s->thread_count; i++)
-    if (s->threads[i].name == name) return i;
-  return NOBODY;
-}
-
 static void thread_created(schedule_t *s, uint64_t task, int32_t pid, int32_t process, uint64_t parent_task, uint64_t comm) {
   if (s->thread_count == MAX_THREADS) return;
   thread_t *parent = schedule_find(s, parent_task);
@@ -160,7 +155,7 @@ void schedule_event(machine_t *m, const uint64_t *arg) {
       thread_created(s, arg[1], (int32_t)arg[2], (int32_t)arg[3], arg[4], arg[5]);
       break;
     case EVENT_EXIT:
-      if (t) t->ended = true;
+      if (t) t->ended = ++s->endings, t->end_code = (int64_t)arg[2], t->end_pc = arg[3];
       break;
     case EVENT_WAKE:
       if (t && !t->system) s->woke = true;
@@ -183,8 +178,9 @@ static uint32_t next_in_order(const uint32_t *runnable, uint32_t n, uint32_t las
   return last != NOBODY && after != NOBODY ? after : first;
 }
 
-static uint32_t follow_plan(schedule_t *s, const uint32_t *runnable, uint32_t n, enum why why, bool gives_way) {
-  if (s->plan.walk) {
+static uint32_t follow_plan(schedule_t *s, const uint32_t *runnable, uint32_t n, enum why why, bool gives_way, uint32_t dull) {
+  if (s->plan.rule == RULE_ORDER) return why == WHY_POINT ? next_in_order(runnable, n, s->last) : dull;
+  if (s->plan.rule == RULE_WALK) {
     if (!gives_way && why != WHY_BLOCK && next_random(&s->random) % 4) return s->last;
     uint32_t others = 0, other[n];
     for (uint32_t i = 0; i < n; i++)
@@ -207,13 +203,14 @@ static void log_departure(schedule_t *s, departure_t d) {
   s->log[s->log_count++] = d;
 }
 
-static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n) {
+static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choice_t *made) {
   schedule_t *s = &m->schedule;
   thread_t *last = &s->threads[s->last];
   bool can_go_on = false;
   for (uint32_t i = 0; i < n; i++) can_go_on |= runnable[i] == s->last;
 
   enum why why = !can_go_on ? WHY_BLOCK : s->interrupted ? WHY_POINT : s->yielded ? WHY_YIELD : s->woke ? WHY_WAKE : WHY_TICK;
+  *made = (choice_t){.why = why, .from = s->last, .dull = runnable[0]};
   if (why == WHY_TICK) last->ticks++;
   if (n == 1) {
     // Nothing to choose. A delay still has to be written down.
@@ -229,7 +226,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n) {
   uint32_t count = why == WHY_POINT ? s->hits[(size_t)s->last * s->points->count + s->point] : ++last->met[why];
   uint32_t point = why == WHY_POINT ? s->point : 0, choice = dull;
   if (s->mode == FOLLOW_PLAN) {
-    choice = follow_plan(s, runnable, n, why, gives_way);
+    choice = follow_plan(s, runnable, n, why, gives_way, dull);
   } else if (s->mode == FOLLOW_LIST) {
     const departure_t *d = find_departure(s, last->name, why, point, count);
     for (uint32_t i = 0; d && i < n; i++)
@@ -237,6 +234,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n) {
   }
   if (s->record && (choice != dull || (why == WHY_POINT && s->delay)))
     log_departure(s, (departure_t){last->name, s->threads[choice].name, why, point, count, why == WHY_POINT ? s->delay : 0});
+  made->dull = dull;
   return choice;
 }
 
@@ -250,12 +248,15 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
     if (!t || t->system) return (int64_t)i;
     runnable[i] = (uint32_t)(t - s->threads);
   }
-  uint32_t chosen = choose(m, runnable, (uint32_t)count);
+  choice_t made;
+  uint32_t chosen = choose(m, runnable, (uint32_t)count, &made);
+  made.to = chosen;
+  s->path = mix(s->path, s->threads[chosen].name);
   if (chosen != s->last) {
     s->switches++;
     s->threads[chosen].ticks = 0;
   }
-  if (m->observer && m->observer->choice) m->observer->choice(m->observer, m, s->last, chosen);
+  if (m->observer && m->observer->choice) m->observer->choice(m->observer, m, &made);
   s->last = chosen;
   s->interrupted = s->yielded = s->woke = false;
   s->delay = 0;
@@ -287,7 +288,7 @@ bool machine_point(cpu_t *c, uint32_t point, uint64_t pc) {
       stop = true;
       delay = s->plan.alarm[i].delay;
     }
-    if (s->plan.walk && next_random(&s->random) % s->plan.walk == 0) stop = true;
+    if (s->plan.rule == RULE_WALK && next_random(&s->random) % s->plan.walk == 0) stop = true;
   }
   if (!stop) return false;
   t->resume_at = pc;

@@ -1,0 +1,37 @@
+// Turns addresses of an ELF program into function names, data object names, source files and
+// lines, from its symbol table and the line tables of its DWARF (versions 2 to 5). The file is
+// untrusted: whatever cannot be read from it is unknown. Names of C++ and legacy Rust are
+// demangled as far as they are fully understood. One symbols_t is for one thread at a time,
+// because lookups keep the names they make.
+#ifndef HEISENBOX_SYMBOLS_H
+#define HEISENBOX_SYMBOLS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct symbols symbols_t;
+
+typedef struct {
+  const char *function;      // null if unknown
+  uint64_t function_offset;  // of the address in that function
+  const char *file;          // path of the source file as the compiler recorded it, null if unknown
+  int line;                  // 0 if unknown
+} place_t;
+
+// Reads an ELF file that stays in memory at `data` until symbols_close. Null if it is not a 64-bit little-endian
+// ELF file. All names and paths returned later live until symbols_close.
+symbols_t *symbols_open(const void *data, size_t size);
+void symbols_close(symbols_t *s);
+
+// The address the linker gave to the byte at this offset of the file (through the PT_LOAD segments). False if no
+// segment holds it.
+bool symbols_address(const symbols_t *s, uint64_t file_offset, uint64_t *address);
+
+// Function, source file and line of an instruction. False if nothing at all is known.
+bool symbols_place(const symbols_t *s, uint64_t address, place_t *out);
+
+// The data object that contains the address. False if none does.
+bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uint64_t *offset, uint64_t *size);
+
+#endif

@@ -1,0 +1,45 @@
+#include "syscalls.h"
+
+#include <stddef.h>
+
+#define PATH(name, at) {name, at, -1, 0}
+#define FD(name) {name, -1, 0, 0}
+#define PLAIN(name) {name, -1, -1, 0}
+#define BORING(name) {name, -1, -1, 1}
+
+static const syscall_t calls[] = {
+    [17] = PLAIN("getcwd"), [19] = PLAIN("eventfd2"), [20] = PLAIN("epoll_create1"), [21] = FD("epoll_ctl"),
+    [22] = FD("epoll_pwait"), [23] = FD("dup"), [24] = FD("dup3"), [25] = FD("fcntl"), [29] = FD("ioctl"),
+    [32] = FD("flock"), [33] = PATH("mknodat", 1), [34] = PATH("mkdirat", 1), [35] = PATH("unlinkat", 1),
+    [36] = PATH("symlinkat", 2), [37] = PATH("linkat", 3), [38] = PATH("renameat", 3), [40] = PATH("mount", 1),
+    [43] = PATH("statfs", 0), [45] = PATH("truncate", 0), [46] = FD("ftruncate"), [47] = FD("fallocate"),
+    [48] = PATH("faccessat", 1), [49] = PATH("chdir", 0), [52] = FD("fchmod"), [53] = PATH("fchmodat", 1),
+    [54] = PATH("fchownat", 1), [55] = FD("fchown"), [56] = PATH("openat", 1), [57] = FD("close"),
+    [59] = PLAIN("pipe2"), [61] = FD("getdents64"), [62] = FD("lseek"), [63] = FD("read"), [64] = FD("write"),
+    [65] = FD("readv"), [66] = FD("writev"), [67] = FD("pread64"), [68] = FD("pwrite64"), [71] = FD("sendfile"),
+    [72] = PLAIN("pselect6"), [73] = PLAIN("ppoll"), [74] = PLAIN("signalfd4"), [78] = PATH("readlinkat", 1),
+    [79] = PATH("newfstatat", 1), [80] = FD("fstat"), [81] = PLAIN("sync"), [82] = FD("fsync"), [83] = FD("fdatasync"),
+    [85] = PLAIN("timerfd_create"), [86] = FD("timerfd_settime"), [88] = PATH("utimensat", 1), [93] = BORING("exit"),
+    [94] = PLAIN("exit_group"), [95] = PLAIN("waitid"), [96] = BORING("set_tid_address"), [98] = BORING("futex"),
+    [99] = BORING("set_robust_list"), [101] = PLAIN("nanosleep"), [113] = BORING("clock_gettime"),
+    [115] = PLAIN("clock_nanosleep"), [124] = BORING("sched_yield"), [129] = PLAIN("kill"), [130] = PLAIN("tkill"),
+    [131] = PLAIN("tgkill"), [132] = BORING("sigaltstack"), [134] = BORING("rt_sigaction"),
+    [135] = BORING("rt_sigprocmask"), [139] = BORING("rt_sigreturn"), [172] = BORING("getpid"),
+    [178] = BORING("gettid"), [186] = PLAIN("msgget"), [188] = PLAIN("msgrcv"), [189] = PLAIN("msgsnd"),
+    [190] = PLAIN("semget"), [191] = PLAIN("semctl"), [193] = PLAIN("semop"), [194] = PLAIN("shmget"),
+    [195] = PLAIN("shmctl"), [196] = PLAIN("shmat"), [197] = PLAIN("shmdt"), [198] = PLAIN("socket"),
+    [200] = FD("bind"), [201] = FD("listen"), [202] = FD("accept"), [203] = FD("connect"), [206] = FD("sendto"),
+    [207] = FD("recvfrom"), [208] = FD("setsockopt"), [210] = FD("shutdown"), [211] = FD("sendmsg"),
+    [212] = FD("recvmsg"), [214] = BORING("brk"), [215] = BORING("munmap"), [216] = BORING("mremap"),
+    [220] = PLAIN("clone"), [221] = PATH("execve", 0), [222] = BORING("mmap"), [226] = BORING("mprotect"),
+    [227] = PLAIN("msync"), [233] = BORING("madvise"), [242] = FD("accept4"), [260] = PLAIN("wait4"),
+    [261] = BORING("prlimit64"), [276] = PATH("renameat2", 3), [278] = PLAIN("getrandom"),
+    [279] = PLAIN("memfd_create"), [281] = PATH("execveat", 1), [291] = PATH("statx", 1), [293] = BORING("rseq"),
+    [425] = PLAIN("io_uring_setup"), [426] = FD("io_uring_enter"), [435] = PLAIN("clone3"),
+    [437] = PATH("openat2", 1), [439] = PATH("faccessat2", 1), [441] = FD("epoll_pwait2"), [449] = BORING("futex_waitv"),
+};
+
+syscall_t syscall_info(uint64_t number) {
+  if (number < sizeof calls / sizeof *calls && calls[number].name) return calls[number];
+  return (syscall_t){NULL, -1, -1, 0};
+}

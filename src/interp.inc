@@ -396,6 +396,7 @@ H(sret) {
   c->spp = PRV_U;
   cpu_update_context(c);
   c->pc = c->sepc;
+  if (TRACED && c->prv == PRV_U) machine_user_resumed(c);
   n--;
   if (unlikely(c->sip & c->sie)) {
     c->icount = RETIRED();

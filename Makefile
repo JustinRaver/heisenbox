@@ -1,0 +1,28 @@
+CC ?= cc
+CFLAGS ?= -O2 -g
+FLAGS = -std=c23 -ffp-contract=off -Wall -Wextra -Isrc
+OBJECTS = $(patsubst src/%.c,build/%.o,$(wildcard src/*.c))
+PARTS = $(filter-out build/main.o,$(OBJECTS))
+TESTS = build/isa_test build/softfp_test build/symbols_test
+
+heisenbox: $(OBJECTS)
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+build/%.o: src/%.c $(wildcard src/*.h) src/interp.inc Makefile | build
+	$(CC) $(CFLAGS) $(FLAGS) -c -o $@ $<
+
+build/%_test: tests/%_test.c $(PARTS)
+	$(CC) $(CFLAGS) $(FLAGS) -o $@ $^ -lm
+
+build:
+	mkdir -p build
+
+test: heisenbox $(TESTS)
+	build/isa_test tests/isa/riscv-tests.tar
+	build/softfp_test
+	build/symbols_test tests/data
+
+clean:
+	rm -rf build heisenbox
+
+.PHONY: test clean

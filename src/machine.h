@@ -40,8 +40,9 @@ typedef struct observer observer_t;
 struct observer {
   void (*access)(observer_t *o, machine_t *m, const access_t *a);
   void (*syscall)(observer_t *o, machine_t *m, uint64_t pc);
+  void (*resumed)(observer_t *o, machine_t *m);  // the kernel goes back to user code
   void (*call)(observer_t *o, machine_t *m, uint64_t target, uint64_t back);  // back is 0 for a return
-  void (*choice)(observer_t *o, machine_t *m, uint32_t from, uint32_t to);
+  void (*choice)(observer_t *o, machine_t *m, const choice_t *choice);
 };
 
 // A file that some process executes code from.
@@ -100,14 +101,12 @@ void text_append(text_t *t, const char *data, size_t len);
 
 static inline uint64_t machine_time(const machine_t *m) { return m->cpu.icount + m->warp; }
 
-// The file and the offset in it that a thread executes at pc. Returns null if unknown.
-const char *machine_locate(const machine_t *m, uint32_t thread, uint64_t pc, uint64_t *offset);
-
 // Called by the processor and the scheduler.
 void machine_sbi_call(machine_t *m);
 void machine_user_access(cpu_t *c, const access_t *a);
 void machine_user_call(cpu_t *c, uint64_t target, uint64_t back);
 void machine_user_syscall(cpu_t *c, uint64_t pc);
+void machine_user_resumed(cpu_t *c);
 void machine_program_started(machine_t *m, const thread_t *t);
 void machine_program_mapped(machine_t *m, const thread_t *t, uint64_t start, uint64_t end, uint64_t offset, uint64_t path);
 

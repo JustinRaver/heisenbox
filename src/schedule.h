@@ -49,13 +49,21 @@ typedef struct {
 } points_t;
 
 typedef struct {
+  enum why why;
+  uint32_t from, to;      // indices of threads
+  uint32_t dull;          // whom the default order would have taken
+} choice_t;
+
+typedef struct {
   uint64_t task;          // address of its task_struct in the guest
   uint64_t comm;          // physical address of its name there
   uint32_t name;          // the same in every schedule: made from the parent's name and a number
   uint32_t parent, children;
   int32_t pid, process;
   bool system;            // the agent: always runs first, never part of a schedule
-  bool ended;
+  uint32_t ended;         // 0 while it lives, then its place in the order of endings
+  int64_t end_code;       // as the kernel sees it: the exit code times 256, or a signal
+  uint64_t end_pc;        // where its user code stood at that time
   uint32_t met[WHY_KINDS];
   uint32_t ticks;         // since it was last chosen
   uint64_t resume_at;     // it was stopped before this instruction and is to pass it now
@@ -64,11 +72,17 @@ typedef struct {
 
 enum mode { FOLLOW_DEFAULT, FOLLOW_LIST, FOLLOW_PLAN };
 
-// What a random schedule does: see search.c.
+// A schedule given by a rule instead of a list: see explore.c.
 #define MAX_ALARMS 8
+enum rule {
+  RULE_ORDER,             // the default order, except where an alarm goes off
+  RULE_PRIORITY,          // the thread with the highest random priority runs; alarms lower it
+  RULE_WALK,              // switch at random, at one of `walk` points
+};
 typedef struct {
+  enum rule rule;
   uint64_t seed;
-  uint32_t walk;          // switch at random at one of this many points; 0 for priorities
+  uint32_t walk;
   uint32_t alarms;
   struct {
     uint32_t point;
@@ -105,7 +119,8 @@ typedef struct {
   bool record;
   departure_t *log;
   uint32_t log_count, log_cap;
-  uint32_t choices, switches;
+  uint32_t choices, switches, endings;
+  uint64_t path;          // hash of all choices so far
 } schedule_t;
 
 uint32_t points_add(points_t *p, uint64_t page, uint32_t slot);
@@ -119,7 +134,6 @@ void schedule_follow_plan(schedule_t *s, const plan_t *plan);
 void schedule_follow_list(schedule_t *s, const departure_t *list, uint32_t count);
 
 thread_t *schedule_find(schedule_t *s, uint64_t task);
-uint32_t schedule_index(const schedule_t *s, uint32_t name);
 
 // The guest kernel asks which of the tasks listed at pa shall run.
 int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count);

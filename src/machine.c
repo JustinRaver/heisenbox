@@ -76,22 +76,6 @@ void machine_program_mapped(machine_t *m, const thread_t *t, uint64_t start, uin
   add_mapping(m, (mapping_t){t->process, path_index(m, name), start, end, offset});
 }
 
-const char *machine_locate(const machine_t *m, uint32_t thread, uint64_t pc, uint64_t *offset) {
-  // A process that never called exec runs what its parent ran.
-  for (uint32_t at = thread; at != NOBODY; at = m->schedule.threads[at].parent) {
-    int32_t process = m->schedule.threads[at].process;
-    for (uint32_t i = m->mapping_count; i-- > 0;) {
-      const mapping_t *a = &m->mappings[i];
-      if (a->process != process) continue;
-      if (a->path == NO_PATH) return NULL;
-      if (pc < a->start || pc >= a->end) continue;
-      *offset = pc - a->start + a->offset;
-      return m->paths[a->path];
-    }
-  }
-  return NULL;
-}
-
 // ---- calls from the guest kernel ----
 
 enum {
@@ -211,6 +195,9 @@ static void deliver_interrupts(machine_t *m) {
   if (m->schedule.interrupted && c->prv == PRV_U) {
     // This happens before the running thread's next instruction, so nothing is lost.
     m->warp += m->schedule.delay;
+    if (m->deadline != NEVER) m->deadline += m->schedule.delay;  // not the program's fault
+    // Whoever slept until now has to be awake when the kernel looks for another thread.
+    if (machine_time(m) >= m->timer) c->sip |= 1u << IRQ_TIMER;
     cpu_take_trap(c, INTERRUPT | IRQ_YIELD, 0);
     return;
   }
@@ -322,7 +309,10 @@ void machine_restore(machine_t *m, const snapshot_t *s) {
   cpu_restore(&m->cpu, &s->cpu);
   m->warp = s->warp;
   m->timer = s->timer;
-  for (int i = 0; i < TEXTS; i++) m->text[i].len = s->text_len[i];
+  for (int i = 0; i < TEXTS; i++) {
+    m->text[i].len = s->text_len[i];
+    if (m->text[i].data) m->text[i].data[m->text[i].len] = 0;
+  }
   m->mapping_count = s->mapping_count;
   m->input_at = 0;
   schedule_restore(&m->schedule, s->threads, s->thread_count, s->last, s->started);
@@ -343,4 +333,9 @@ void machine_user_call(cpu_t *c, uint64_t target, uint64_t back) {
 void machine_user_syscall(cpu_t *c, uint64_t pc) {
   observer_t *o = c->m->observer;
   if (o->syscall) o->syscall(o, c->m, pc);
+}
+
+void machine_user_resumed(cpu_t *c) {
+  observer_t *o = c->m->observer;
+  if (o->resumed) o->resumed(o, c->m);
 }
