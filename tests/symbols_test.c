@@ -979,7 +979,7 @@ int main(int argc, char **argv) {
     void (*test)(symbols_t *);
   } programs[] = {{"shapes.elf", test_shapes}, {"dwarf4.elf", test_dwarf4}, {"cpp.elf", test_cpp},
                   {"pie.elf", test_pie}, {"shapes.elf", test_shapes_frames}, {"inline5.elf", test_inline5},
-                  {"inline4.elf", test_inline4}, {"inlinecpp.elf", test_inline_cpp}};
+                  {"inline4.elf", test_inline4}, {"inlinecpp.elf", test_inline_cpp}, {"packed.elf", test_inline5}};
   int damaged = 0;
   for (size_t i = 0; i < sizeof programs / sizeof *programs; i++) {
     buffer_t file = load(argv[1], programs[i].name);

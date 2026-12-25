@@ -9,12 +9,13 @@
 
 #include "bytes.h"
 #include "demangle.h"
+#include "inflate.h"
 #include "inlines.h"
 
 enum { ELF_HEADER = 64, SEGMENT_HEADER = 56, SECTION_HEADER = 64, SYMBOL_ENTRY = 24 };
 enum { PT_LOAD = 1, PN_XNUM = 0xffff };
 enum { SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_NOBITS = 8, SHT_DYNSYM = 11 };
-enum { SHF_ALLOC = 0x2, SHF_EXECINSTR = 0x4, SHF_COMPRESSED = 0x800 };
+enum { SHF_ALLOC = 0x2, SHF_EXECINSTR = 0x4, SHF_COMPRESSED = 0x800, COMPRESSED_WITH_ZLIB = 1 };
 enum { SHN_UNDEF = 0, SHN_LORESERVE = 0xff00, SHN_XINDEX = 0xffff };
 enum { STB_LOCAL = 0, STT_OBJECT = 1, STT_FUNC = 2, STT_GNU_IFUNC = 10 };
 enum { LNS_COPY = 1, LNS_ADVANCE_PC, LNS_ADVANCE_LINE, LNS_SET_FILE, LNS_CONST_ADD_PC = 8, LNS_FIXED_ADVANCE_PC };
@@ -59,6 +60,8 @@ typedef struct {
   uint16_t version;
 } line_program_t;
 
+enum { DEBUG_SECTIONS = 9 };
+
 struct symbols {
   bytes_t file;
   uint64_t section_table, section_count;
@@ -83,6 +86,7 @@ struct symbols {
     size_t count, cap;
   } line_programs;  // in order of offset
   dwarf_t dwarf;
+  uint8_t *unpacked[DEBUG_SECTIONS];  // those that were compressed
   inlines_t *inlines;  // made at the first call of symbols_frames
   bool out_of_memory;
 };
@@ -484,6 +488,23 @@ static void read_lines(symbols_t *s, bytes_t section) {
   }
 }
 
+// Go compresses its debug information unless it is told not to.
+static bytes_t unpack(symbols_t *s, const section_t *section, uint8_t **unpacked) {
+  if (!within(section->offset, section->size, s->file.size)) return (bytes_t){0};
+  cursor_t c = cursor((bytes_t){s->file.data + section->offset, (size_t)section->size});
+  uint32_t format = u32(&c);
+  u32(&c);
+  uint64_t size = u64(&c);
+  u64(&c);
+  // Nothing gets more than 1032 times as long, whatever a damaged file says.
+  if (c.bad || format != COMPRESSED_WITH_ZLIB || !size || size / 1032 > left(&c)) return (bytes_t){0};
+  free(*unpacked);
+  *unpacked = malloc(size);
+  if (!*unpacked) s->out_of_memory = true;
+  if (!*unpacked || !inflate(c.at, left(&c), *unpacked, size)) return (bytes_t){0};
+  return (bytes_t){*unpacked, size};
+}
+
 static void read_sections(symbols_t *s, uint64_t names_index) {
   section_t section, names_section;
   bytes_t names = {0}, lines = {0};
@@ -492,24 +513,26 @@ static void read_sections(symbols_t *s, uint64_t names_index) {
     const char *name;
     bytes_t *contents;
     bool strings;
-  } wanted[] = {{".debug_line", &lines, false},
-                {".debug_info", &d->info, false},
-                {".debug_abbrev", &d->abbrev, false},
-                {".debug_str", &d->strings, true},
-                {".debug_line_str", &d->line_strings, true},
-                {".debug_str_offsets", &d->string_offsets, false},
-                {".debug_addr", &d->addresses, false},
-                {".debug_ranges", &d->ranges, false},
-                {".debug_rnglists", &d->range_lists, false}};
+  } wanted[DEBUG_SECTIONS] = {
+      {".debug_line", &lines, false},
+      {".debug_info", &d->info, false},
+      {".debug_abbrev", &d->abbrev, false},
+      {".debug_str", &d->strings, true},
+      {".debug_line_str", &d->line_strings, true},
+      {".debug_str_offsets", &d->string_offsets, false},
+      {".debug_addr", &d->addresses, false},
+      {".debug_ranges", &d->ranges, false},
+      {".debug_rnglists", &d->range_lists, false}};
   if (section_header(s, names_index, &names_section)) names = string_table(contents(s, &names_section));
   for (uint64_t i = 0; i < s->section_count && section_header(s, i, &section); i++) {
     if (section.flags & SHF_ALLOC && section.flags & SHF_EXECINSTR)
       PUSH(s, s->code, (span_t){.start = section.address, .end = after(section.address, section.size)});
     const char *name = string_at(names, section.name);
     if (!name) continue;
-    for (size_t j = 0; j < sizeof wanted / sizeof *wanted; j++) {
+    for (size_t j = 0; j < DEBUG_SECTIONS; j++) {
       if (strcmp(name, wanted[j].name)) continue;
-      *wanted[j].contents = wanted[j].strings ? string_table(contents(s, &section)) : contents(s, &section);
+      bytes_t found = section.flags & SHF_COMPRESSED ? unpack(s, &section, &s->unpacked[j]) : contents(s, &section);
+      *wanted[j].contents = wanted[j].strings ? string_table(found) : found;
     }
   }
   spans_index(&s->code);
@@ -568,6 +591,7 @@ static void free_names(names_t *names) {
 void symbols_close(symbols_t *s) {
   if (!s) return;
   inlines_close(s->inlines);
+  for (size_t i = 0; i < DEBUG_SECTIONS; i++) free(s->unpacked[i]);
   for (size_t i = 0; i < s->sources.count; i++) free(s->sources.list[i].path);
   free_names(&s->function_names);
   free_names(&s->object_names);

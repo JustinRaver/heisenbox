@@ -343,6 +343,11 @@ static bool name_actor(actor_t *a, const names_t *n, uint32_t thread, const watc
   for (uint32_t i = 0; i < t->outer_count; i++) {
     if (t->outer[i].depth >= depth) continue;
     frame_t f = name_code(n, thread, t->outer[i].target);
+    if (f.function && !strncmp(f.function, "runtime.mstart", 14)) {  // a thread of Go runs any goroutine
+      free_frame(&f);
+      a->name[0] = 0;
+      return true;
+    }
     if (f.function && f.file && !f.library) {
       snprintf(a->name, sizeof a->name, "%s", f.function);
       depth = t->outer[i].depth;
