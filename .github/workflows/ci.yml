@@ -1,0 +1,87 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+
+jobs:
+  guest:
+    name: guest system
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: build/guest.img
+          key: guest-${{ hashFiles('guest/**') }}
+      - run: make guest
+        if: steps.cache.outputs.cache-hit != 'true'
+      - run: sha256sum build/guest.img
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guest
+          path: build/guest.img
+
+  test:
+    name: ${{ matrix.name }}
+    needs: guest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, runner: macos-15 }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm }
+          - { name: linux-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest
+          path: build
+      - name: Build and test
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            docker build -q -t compilers -f .github/Dockerfile .github
+            docker run --rm -v "$PWD:/src" -w /src compilers make -s test LDFLAGS=-static
+          else
+            make -s test CFLAGS="-O2 -g -mmacosx-version-min=13.0"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: states-${{ matrix.name }}
+          path: build/states.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: heisenbox-${{ matrix.name }}
+          path: heisenbox
+
+  sanitizers:
+    needs: guest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest
+          path: build
+      - run: |
+          docker build -q -t compilers -f .github/Dockerfile .github
+          docker run --rm -e ASAN_OPTIONS=detect_leaks=0 -v "$PWD:/src" -w /src compilers make -s test CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined"
+
+  same-everywhere:
+    name: the same machine on all of them
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: states-*
+          path: states
+      - run: |
+          cd states && tail -n +1 */states.txt
+          for other in */states.txt; do diff states-linux-x86_64/states.txt "$other"; done

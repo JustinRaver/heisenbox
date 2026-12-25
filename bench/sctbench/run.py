@@ -9,6 +9,7 @@ parser.add_argument('--time', type=float, default=0, help='give up after so many
 parser.add_argument('--seeds', type=int, default=1, help='repeat each program with so many seeds (1)')
 parser.add_argument('--at-once', type=int, default=1, help='programs to test side by side (1)')
 parser.add_argument('--workers', type=int, default=0, help='processes for each of them (one per processor)')
+parser.add_argument('--search', default='guided', help='guided, pct or random (guided)')
 parser.add_argument('--only', default='', help='a regular expression for the names')
 parser.add_argument('--json', type=pathlib.Path, help='write all results to this file')
 parser.add_argument('--heisenbox', type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2] / 'heisenbox')
@@ -18,7 +19,7 @@ options = parser.parse_args()
 def test(folder, seed):
     arguments = shlex.split((folder / 'args').read_text())
     with tempfile.TemporaryDirectory() as temporary:
-        command = [options.heisenbox, 'test', '--json', '--save', f'{temporary}/world', '--schedules', str(options.schedules), '--seed', str(seed)]
+        command = [options.heisenbox, 'test', '--json', '--save', f'{temporary}/world', '--schedules', str(options.schedules), '--seed', str(seed), '--search', options.search]
         command += ['--time', str(options.time)] if options.time else []
         command += ['--workers', str(options.workers)] if options.workers else []
         for extra in sorted(folder.iterdir()):
