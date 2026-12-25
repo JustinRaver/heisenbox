@@ -53,8 +53,8 @@ jobs:
           path: ${{ matrix.search }}-${{ matrix.seed }}.json
 
   table:
-    needs: sctbench
-    if: always() && needs.sctbench.result != 'skipped'
+    needs: [sctbench, software]
+    if: always() && needs.sctbench.result != 'skipped' && needs.software.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -63,7 +63,14 @@ jobs:
           pattern: results-*
           merge-multiple: true
           path: results
-      - run: python3 bench/sctbench/table.py results/*.json --save results.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: software-*
+          merge-multiple: true
+          path: software
+      - run: |
+          python3 bench/sctbench/table.py results/*.json --save results.json | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 bench/software.py --table software/*.json | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: table
@@ -88,7 +95,12 @@ jobs:
           install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
           cp artifacts/guest/guest.img .
           install -m 755 artifacts/examples/withdraw-* programs/sqlite/
-          python3 bench/software.py programs/sqlite --first-seed ${{ matrix.seed }} | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 bench/software.py programs/sqlite --first-seed ${{ matrix.seed }} --json software-${{ matrix.seed }}.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: software-${{ matrix.seed }}
+          path: software-${{ matrix.seed }}.json
 
   speed:
     name: speed in the box
@@ -106,11 +118,8 @@ jobs:
           python3 bench/speed.py | tee -a "$GITHUB_STEP_SUMMARY"
 
   alone:
-    name: the examples without heisenbox, ${{ matrix.runner }}
-    strategy:
-      matrix:
-        runner: [ubuntu-24.04-arm, macos-15]
-    runs-on: ${{ matrix.runner }}
+    name: the examples without heisenbox
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v7
