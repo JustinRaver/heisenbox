@@ -21,10 +21,6 @@ enum { STB_LOCAL = 0, STT_OBJECT = 1, STT_FUNC = 2, STT_GNU_IFUNC = 10 };
 enum { LNS_COPY = 1, LNS_ADVANCE_PC, LNS_ADVANCE_LINE, LNS_SET_FILE, LNS_CONST_ADD_PC = 8, LNS_FIXED_ADVANCE_PC };
 enum { LNE_END_SEQUENCE = 1, LNE_SET_ADDRESS, LNE_DEFINE_FILE };
 enum { LNCT_PATH = 1, LNCT_DIRECTORY_INDEX };
-enum {
-  FORM_DATA2 = 0x05, FORM_DATA4 = 0x06, FORM_DATA8 = 0x07, FORM_STRING = 0x08, FORM_BLOCK = 0x09,
-  FORM_DATA1 = 0x0b, FORM_STRP = 0x0e, FORM_UDATA = 0x0f, FORM_DATA16 = 0x1e, FORM_LINE_STRP = 0x1f
-};
 
 #define NO_FILE SIZE_MAX
 #define LONGEST_PATH 4096
@@ -86,8 +82,9 @@ struct symbols {
     line_program_t *list;
     size_t count, cap;
   } line_programs;  // in order of offset
-  dwarf_t dwarf;
+  dwarf_sections_t sections;
   uint8_t *unpacked[DEBUG_SECTIONS];  // those that were compressed
+  dwarf_t *dwarf;      // the entries, made when they are first needed
   inlines_t *inlines;  // made at the first call of symbols_frames
   bool out_of_memory;
 };
@@ -321,8 +318,8 @@ static void read_field(const symbols_t *s, cursor_t *c, const unit_t *unit, uint
   uint64_t number = 0;
   switch (form) {
     case FORM_STRING: string = text(c); break;
-    case FORM_STRP: string = string_at(s->dwarf.strings, fixed(c, unit->offset_size)); break;
-    case FORM_LINE_STRP: string = string_at(s->dwarf.line_strings, fixed(c, unit->offset_size)); break;
+    case FORM_STRP: string = string_at(s->sections.strings, fixed(c, unit->offset_size)); break;
+    case FORM_LINE_STRP: string = string_at(s->sections.line_strings, fixed(c, unit->offset_size)); break;
     case FORM_UDATA: number = uleb(c); break;
     case FORM_DATA1: number = u8(c); break;
     case FORM_DATA2: number = u16(c); break;
@@ -514,7 +511,7 @@ static bytes_t unpack(symbols_t *s, const section_t *section, uint8_t **unpacked
 static void read_sections(symbols_t *s, uint64_t names_index) {
   section_t section, names_section;
   bytes_t names = {0}, lines = {0};
-  dwarf_t *d = &s->dwarf;
+  dwarf_sections_t *d = &s->sections;
   const struct {
     const char *name;
     bytes_t *contents;
@@ -597,6 +594,7 @@ static void free_names(names_t *names) {
 void symbols_close(symbols_t *s) {
   if (!s) return;
   inlines_close(s->inlines);
+  dwarf_close(s->dwarf);
   for (size_t i = 0; i < DEBUG_SECTIONS; i++) free(s->unpacked[i]);
   for (size_t i = 0; i < s->sources.count; i++) free(s->sources.list[i].path);
   free_names(&s->function_names);
@@ -695,11 +693,17 @@ static const char *call_path(const symbols_t *s, const inlined_t *frame) {
   return source_path(&s->sources.list[program->first_source + (size_t)index]);
 }
 
+// Null if there are none.
+static dwarf_t *entries_of(symbols_t *s) {
+  if (!s->dwarf && s->sections.info.size) s->dwarf = dwarf_open(&s->sections);
+  return s->dwarf;
+}
+
 uint32_t symbols_frames(symbols_t *s, uint64_t address, place_t *out, uint32_t most) {
   place_t place;
   bool known = symbols_place(s, address, &place);
   if (!most) return 0;
-  if (!s->inlines && s->dwarf.info.size) s->inlines = inlines_open(&s->dwarf, &s->code);
+  if (!s->inlines && entries_of(s)) s->inlines = inlines_open(s->dwarf, &s->code);
   inlined_t frame;
   if (!s->inlines || !inlines_find(s->inlines, address, &frame)) {
     if (known) out[0] = place;
