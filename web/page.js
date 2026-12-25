@@ -1,7 +1,7 @@
 import { createEditor } from './editor.js';
 import { element, showStory } from './story.js';
 
-// How often each program fails when it simply runs: measured with bench/often.c on a Mac.
+// How often each program fails when it simply runs: measured with bench/often.sh.
 const EXAMPLES = [
   { file: 'cache.c', name: 'A cache behind a lock', runs: 100000, fails: 0 },
   { file: 'stack.c', name: 'A stack without locks', runs: 100000, fails: 1 },

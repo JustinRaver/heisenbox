@@ -89,3 +89,29 @@ jobs:
           cp artifacts/guest/guest.img .
           install -m 755 artifacts/examples/withdraw-* programs/sqlite/
           python3 bench/software.py programs/sqlite --first-seed ${{ matrix.seed }} | tee -a "$GITHUB_STEP_SUMMARY"
+
+  speed:
+    name: speed in the box
+    needs: ci
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - run: |
+          install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
+          cp artifacts/guest/guest.img .
+          docker build -q -t heisenbox-toolchain guest
+          python3 bench/speed.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+  alone:
+    name: the examples without heisenbox, ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+      - run: bench/often.sh 100000 | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,5 +1,5 @@
-// Runs a program many times, as everybody does who looks for a rare failure, and counts how
-// often it fails. A run that is not over after ten seconds hangs.
+// Runs a program many times, one after the other, as everybody does who looks for a rare failure,
+// and counts how often it fails. A run that is not over after two seconds hangs.
 //
 //   cc -O2 -o often bench/often.c && ./often 100000 ./program
 #include <signal.h>
@@ -30,11 +30,11 @@ int main(int argc, char **argv) {
     pid_t pid;
     if (posix_spawn(&pid, argv[2], &silent, NULL, argv + 2, environ)) return 2;
     child = pid;
-    alarm(10);
+    alarm(2);
     waitpid(pid, &status, 0);
     alarm(0);
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) hung++;
     else failed += status != 0;
   }
-  printf("%s: %ld runs, %ld failed, %ld hung\n", argv[2], runs, failed, hung);
+  printf("%ld of %ld runs failed, %ld of them hung\n", failed + hung, runs, hung);
 }
