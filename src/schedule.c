@@ -158,6 +158,7 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->runnable = 1;
   s->started = saved->started;
   s->begun_at = s->departed_at = saved->begun_at;
+  s->chosen_at = NEVER;
   map_clear(&s->by_task);
   for (uint32_t i = 0; i < s->thread_count; i++) *map_put(&s->by_task, s->threads[i].task) = i + 1;
   memcpy(s->timers, saved->timers, sizeof s->timers);
@@ -167,9 +168,10 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->delay = 0;
 }
 
-static void timer_started(schedule_t *s, thread_t *t, uint64_t now, uint64_t ns) {
+static void timer_started(machine_t *m, thread_t *t, uint64_t ns) {
+  schedule_t *s = &m->schedule;
   if (!s->started || !ns) return;
-  if (t) t->alarm = now + ns;
+  if (t) t->alarm = true, t->alarm_at = m->cpu.stretches;
   uint64_t *longest = &s->timers[63 - __builtin_clzll(ns)];
   if (ns > *longest) *longest = ns;
 }
@@ -186,7 +188,7 @@ static void take_note(machine_t *m, const uint64_t *arg) {
       if (t && !t->system) s->woke = true;
       break;
     case EVENT_YIELD: s->yielded = true; break;
-    case EVENT_TIMER: timer_started(s, t, machine_time(m), arg[2]); break;
+    case EVENT_TIMER: timer_started(m, t, arg[2]); break;
     case EVENT_EXEC: machine_program_started(m, t); break;
     case EVENT_MMAP: machine_program_mapped(m, t, arg[2], arg[3], arg[4], arg[5]); break;
     case EVENT_CLOCK: m->clock_page = arg[2]; break;
@@ -314,11 +316,20 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   return choice;
 }
 
+bool schedule_has_alarm(const machine_t *m, uint32_t thread) {
+  const schedule_t *s = &m->schedule;
+  const thread_t *t = &s->threads[thread];
+  bool went_on = thread == s->last && m->cpu.stretches > s->chosen_at && m->cpu.stretches > t->alarm_at;
+  return t->alarm && !t->ended && !went_on;
+}
+
 int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
   schedule_t *s = &m->schedule;
   uint32_t runnable[count];
   uint64_t tasks[count];
   if (!s->started || s->last == NOBODY || !count || !cpu_read_physical(&m->cpu, pa, tasks, count * 8)) return -1;
+  s->threads[s->last].alarm = schedule_has_alarm(m, s->last);
+  s->chosen_at = NEVER;
   for (uint64_t i = 0; i < count; i++) {
     const thread_t *t = schedule_find(s, tasks[i]);
     if (!t || t->system) return (int64_t)i;
@@ -335,8 +346,8 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
   s->passed = false;
   s->favoured = 0;
   s->runnable = (uint32_t)count;
-  s->threads[chosen].alarm = 0;
   s->last_choice = machine_time(m);
+  s->chosen_at = m->cpu.stretches;
   if (m->observer && m->observer->choice) m->observer->choice(m->observer, m, &made);
   s->last = chosen;
   s->interrupted = s->yielded = s->woke = false;

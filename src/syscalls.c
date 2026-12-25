@@ -88,13 +88,11 @@ bool syscall_replaces_memory(uint64_t number, const uint64_t *arg, uint64_t resu
 }
 
 bool syscall_brings_surprises(uint64_t number, const uint64_t *arg) {
-  enum { FCNTL = 25, TIMERFD_SETTIME = 86, SETITIMER = 103, TIMER_SETTIME = 110, CLOCK_SETTIME = 112, CLOCK_NANOSLEEP = 115,
-         SETRLIMIT = 164, SETTIMEOFDAY = 170, ADJTIMEX = 171, SOCKET = 198, PRLIMIT = 261, CLOCK_ADJTIME = 266, SCHED_SETATTR = 274,
-         IO_URING_SETUP = 425 };
+  enum { FCNTL = 25, TIMERFD_SETTIME = 86, SETITIMER = 103, TIMER_SETTIME = 110, CLOCK_NANOSLEEP = 115, SETRLIMIT = 164, SOCKET = 198,
+         PRLIMIT = 261, SCHED_SETATTR = 274, IO_URING_SETUP = 425 };
   enum { SET_LEASE = 1024, REALTIME = 0, MONOTONIC = 1, BOOT_TIME = 7, LIMIT_OF_CPU = 0, UNIX = 1 };
   switch (number) {
-    case TIMERFD_SETTIME: case SETITIMER: case TIMER_SETTIME: case CLOCK_SETTIME: case SETTIMEOFDAY: case ADJTIMEX: case CLOCK_ADJTIME:
-    case SCHED_SETATTR: case IO_URING_SETUP: return true;
+    case TIMERFD_SETTIME: case SETITIMER: case TIMER_SETTIME: case SCHED_SETATTR: case IO_URING_SETUP: return true;
     case CLOCK_NANOSLEEP: return arg[0] != REALTIME && arg[0] != MONOTONIC && arg[0] != BOOT_TIME;  // but the processor time of somebody
     case SETRLIMIT: return arg[0] == LIMIT_OF_CPU;
     case PRLIMIT: return arg[1] == LIMIT_OF_CPU && arg[2];

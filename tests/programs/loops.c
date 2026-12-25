@@ -222,6 +222,52 @@ static void waits_for_a_timeout(void) {
   while (!flag) {}
 }
 
+// The kernel takes another kind of timer for this one, which rings some milliseconds too late.
+static void *hears_nothing(void *unused) {
+  struct timeval limit = {.tv_usec = 2 * LONG_ENOUGH * 1000};
+  int fd[2];
+  char byte;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, fd) || setsockopt(fd[0], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit)) _exit(2);
+  if (recv(fd[0], &byte, 1, 0) >= 0) _exit(2);
+  flag = 1;
+  return unused;
+}
+
+static void waits_for_silence(void) {
+  start(hears_nothing, NULL);
+  while (!flag) {}
+}
+
+typedef struct {
+  uint64_t data;
+  uint32_t key, flags;
+  uint16_t operation, priority;
+  uint32_t file;
+  uint64_t memory, size, offset, reserved;
+  uint32_t more_flags, event_file;
+} job_t;
+
+static uint64_t context;
+
+static void *wants_two_results(void *unused) {
+  uint64_t results[2][4];
+  if (syscall(SYS_io_getevents, context, 2, 2, results, &(struct timespec){.tv_nsec = LONG_ENOUGH * 1000000})) _exit(2);
+  flag = 1;
+  return unused;
+}
+
+// The other thread is woken up for nothing and sleeps again, with the same timer.
+static void takes_the_results_away(void) {
+  char byte;
+  uint64_t results[2][4];
+  job_t read_zero = {.file = (uint32_t)open("/dev/zero", O_RDONLY), .memory = (uintptr_t)&byte, .size = 1}, *jobs[] = {&read_zero, &read_zero};
+  if (syscall(SYS_io_setup, 8, &context)) _exit(2);
+  start(wants_two_results, NULL);
+  nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+  if (syscall(SYS_io_submit, context, 2, jobs) != 2 || syscall(SYS_io_getevents, context, 0, 2, results, NULL) != 2) _exit(2);
+  while (!flag) {}
+}
+
 static void *blinks(void *unused) {
   while (!other) {
     flag = 1;
@@ -395,6 +441,7 @@ static const struct {
              LOOP(reads_the_last_tick), LOOP(waits_for_processor_time), LOOP(waits_for_the_limit), LOOP(waits_with_a_clock_set_back),
              LOOP(waits_urgently), LOOP(waits_for_a_period),
              LOOP(waits_for_an_alarm), LOOP(waits_for_many_alarms), LOOP(waits_for_a_sleeper), LOOP(waits_for_a_timeout),
+             LOOP(waits_for_silence), LOOP(takes_the_results_away),
              LOOP(waits_for_glimpses), LOOP(waits_for_the_network), LOOP(waits_for_a_process), LOOP(waits_for_a_signal),
              LOOP(waits_for_a_byte), LOOP(reads_a_file),
              LOOP(does_nothing), LOOP(follows_a_ring), LOOP(calls_functions), LOOP(waits_for_a_spinlock), LOOP(two_wait),

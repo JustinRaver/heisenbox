@@ -87,7 +87,8 @@ typedef struct {
   uint32_t met[WHY_KINDS];
   uint32_t ticks;         // since it was last chosen
   uint64_t resume_at;     // it was stopped before this instruction and is to pass it now
-  uint64_t alarm;         // when it wakes up by itself at the latest, on the machine's clock
+  bool alarm;             // a call of it has started a timer, see schedule_has_alarm
+  uint64_t alarm_at;      // the stretches in user code until then
   int64_t priority;
 } thread_t;
 
@@ -137,6 +138,7 @@ typedef struct {
   uint32_t last;          // who had the processor last
   uint32_t runnable;      // how many could run then, itself included
   uint64_t last_choice;   // and when that was, on the machine's clock
+  uint64_t chosen_at;     // and the stretches in user code until then, or NEVER while somebody else runs
   uint64_t timers[TIMERS];
   bool started;
   uint32_t older;         // threads that existed when the test began. The next one is its first.
@@ -190,6 +192,11 @@ thread_t *schedule_find(schedule_t *s, uint64_t task);
 
 // The guest kernel asks which of the tasks listed at pa shall run.
 int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count);
+
+// Whether the thread, by its index, will be woken up by a timer. The timers of a system call are
+// gone when its thread executes code of its own again, not when they ring: the kernel wakes up a
+// thread later than it was asked to, and the thread may sleep again with the same timer.
+bool schedule_has_alarm(const machine_t *m, uint32_t thread);
 void schedule_event(machine_t *m, const uint64_t *arg);
 
 // A thread stands before a point. Returns true if it has to give way first.

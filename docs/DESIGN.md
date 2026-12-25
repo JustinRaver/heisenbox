@@ -140,14 +140,17 @@ comes back to a state in which its registers and its own memory have been before
   the last tick,
 - the kernel was only asked for things that leave no trace, such as `sched_yield`,
 
-then it will do the same for ever. If that is true for every thread that can run, and no timer is set,
-the program hangs, in whatever order the threads run from there on. "Its own memory" is what no other
-running thread has touched while it was changed. The state is compared with one earlier state only,
-which is replaced after 1, 2, 4, 8 … steps [7]: that finds a circle of any length.
+then it will do the same for ever. If that is true for every thread that can run, and no other thread
+waits with a time limit, the program hangs, in whatever order the threads run from there on. "Its own
+memory" is what no other running thread has touched while it was changed. The state is compared with one
+earlier state only, which is replaced after 1, 2, 4, 8 … steps [7]: that finds a circle of any length.
 
-The kernel gets another 10 ms to finish what it may still have to do for a thread that waits. And once
-the program has asked for something that may happen later without a thread that does it, such as a timer
-that rings again, a limit of processor time or a network connection, there is no proof any more.
+A time limit counts until its thread executes code of its own again, not until the time is over. The
+kernel wakes up some threads later than they have asked for, by up to 64 ms, and a thread that was woken
+up for nothing can sleep again with the same timer. The kernel gets another 10 ms to finish what it may
+still have to do for a thread that waits. And once the program has asked for something that may happen
+later without a thread that does it, such as a timer that rings again, a limit of processor time or a
+network connection, there is no proof any more.
 `tests/programs/loops.c` holds loops that go on for ever, and loops that only look like it.
 
 Some loops cannot be recognized like that, for example one that counts its rounds, or two threads that

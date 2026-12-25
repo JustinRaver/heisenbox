@@ -3,8 +3,8 @@
 // A thread goes round in circles if its registers and its own memory come back to what they were,
 // and in between nothing has changed that it shares with others, nobody has read the clock, and
 // the kernel was only asked for things that leave no trace. It will do the same again and again. If
-// that is true for every thread that can run, and no alarm is set that could wake another one,
-// none of them ever gets on, in whatever order they run.
+// that is true for every thread that can run, and no other one waits with a time limit, none of them
+// ever gets on, in whatever order they run.
 #ifndef HEISENBOX_CIRCLE_H
 #define HEISENBOX_CIRCLE_H
 

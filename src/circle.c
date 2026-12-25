@@ -185,9 +185,8 @@ static void see_event(observer_t *o, machine_t *m, const uint64_t *arg) {
 // ---- the look ----
 
 static bool somebody_will_wake_up(const machine_t *m) {
-  const schedule_t *s = &m->schedule;
-  for (uint32_t i = 0; i < s->thread_count; i++)
-    if (s->threads[i].alarm > machine_time(m)) return true;
+  for (uint32_t i = 0; i < m->schedule.thread_count; i++)
+    if (schedule_has_alarm(m, i)) return true;
   return false;
 }
 
