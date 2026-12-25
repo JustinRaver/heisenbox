@@ -11,7 +11,7 @@
 #endif
 
 void box_init(box_t *b, machine_t *m, int workers) {
-  *b = (box_t){.m = m, .workers = workers, .instruction_limit = 2000000000, .time_limit = 60000000000};
+  *b = (box_t){.m = m, .workers = workers, .instruction_limit = 10000000000, .time_limit = 60000000000, .rule_limit = NEVER};
   b->start = machine_snapshot(m);
   b->start_count = m->cpu.icount;
   b->start_time = machine_time(m);
@@ -21,8 +21,16 @@ void box_init(box_t *b, machine_t *m, int workers) {
 static enum stop_reason run_until(box_t *b, const plan_t *plan, uint64_t count) {
   machine_restore(b->m, b->start);
   schedule_follow(&b->m->schedule, plan);
+  b->m->schedule.rule_end = b->rule_limit == NEVER ? NEVER : b->start_count + b->rule_limit;
   b->m->deadline = b->start_time + b->time_limit;
   return machine_run(b->m, count);
+}
+
+void box_set_limits(box_t *b, uint64_t instructions, uint64_t time) {
+  enum { LEAST = 400000000 };
+  b->rule_limit = 4 * instructions + LEAST;
+  b->instruction_limit = b->rule_limit + 4 * instructions + 4ull * LEAST;
+  b->time_limit += time;
 }
 
 void box_skip_start(box_t *b) {
@@ -38,7 +46,7 @@ outcome_t box_run(box_t *b, const plan_t *plan) {
   machine_t *m = b->m;
   enum stop_reason reason = run_until(b, plan, b->start_count + b->instruction_limit);
   return (outcome_t){.reason = reason, .exit_code = reason == STOP_EXIT ? m->exit_code : 0, .instructions = m->cpu.icount - b->start_count,
-                     .path = m->schedule.path, .choices = m->schedule.choices, .quiet = machine_time(m) - m->schedule.last_choice};
+                     .time = machine_time(m) - b->start_time, .path = m->schedule.path, .choices = m->schedule.choices, .quiet = machine_time(m) - m->schedule.last_choice};
 }
 
 bool outcome_fails(const outcome_t *o) { return o->reason != STOP_EXIT || o->exit_code != 0; }

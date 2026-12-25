@@ -559,9 +559,11 @@ static bool begin(search_t *s, failure_t *failure) {
   s->choices = outcome.choices;
   learn_timers(s, s->b->m->schedule.timers);
   if (outcome_fails(&outcome)) {
+    if (outcome.reason == STOP_LIMIT) box_set_limits(s->b, 0, 0);  // less is enough to see how it hangs
     *failure = (failure_t){.outcome = outcome};
     return true;
   }
+  box_set_limits(s->b, outcome.instructions, outcome.time);
   s->b->m->schedule.coverage = &s->coverage;
   profile(s, &(plan_t){0}, 1);
   keep(s, &outcome, NULL, 0, s->in_order.total, s->in_order.contested)->profiled = true;

@@ -51,6 +51,8 @@ static int check(const text_t *guest, const text_t *programs, const char *name, 
   for (int i = 0; i < 4; i++)
     if (search_step(&s, UINT64_MAX, &failure)) break;
   for (uint64_t i = 0; i < runs; i++) {
+    if (i % 2) b.rule_limit = b.skipped + 5000 * i;  // the rule ends in the middle of the run
+    else b.rule_limit = NEVER;
     plan_t plan = random_plan(i), other = random_plan(i + 1000);
     box_run(&b, &other);
     outcome_t warm = box_run(&b, &plan);

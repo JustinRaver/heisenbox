@@ -25,7 +25,7 @@ const char *outcome_text(const outcome_t *o, char *buffer, size_t size) {
       break;
     case STOP_IDLE:
     case STOP_LATE: snprintf(buffer, size, "%s", everyone_waits(o) ? "hangs: every thread waits" : "hangs: not finished when its time was over"); break;
-    case STOP_LIMIT: snprintf(buffer, size, "hangs: it keeps running and gets nowhere"); break;
+    case STOP_LIMIT: snprintf(buffer, size, "hangs: still running after %.1f billion instructions", (double)o->instructions / 1e9); break;
     default: snprintf(buffer, size, "the guest system has stopped"); break;
   }
   return buffer;
@@ -97,6 +97,23 @@ static void stop_text(const step_t *s, char *out, size_t size) {
   }
 }
 
+static void step_text(const step_t *s, char *out, size_t size) {
+  switch (s->kind) {
+    case STEP_ACCESS: access_text(s, out, size); break;
+    case STEP_SYSCALL: snprintf(out, size, "%s", s->call); break;
+    case STEP_STOP: stop_text(s, out, size); break;
+    case STEP_GO: snprintf(out, size, "goes on"); break;
+    case STEP_SKIPPED: snprintf(out, size, "(%u more uses of %s)", s->skipped, s->memory); break;
+  }
+}
+
+static bool has_place(const step_t *s) { return s->kind != STEP_GO && s->kind != STEP_SKIPPED; }
+
+static void step_place(const step_t *s, char *out, size_t size) {
+  if (s->script.function) script_text(&s->script, out, size);
+  else place_text(&s->stack, out, size);
+}
+
 // ---- for people ----
 
 static const char *paint(bool color, int number) {
@@ -145,8 +162,7 @@ static void put(layout_t *l, const story_t *s, uint32_t thread, const char *styl
 
 static void put_place(layout_t *l, const story_t *s, const step_t *step) {
   char place[256], line[300];
-  if (step->script.function) script_text(&step->script, place, sizeof place);
-  else place_text(&step->stack, place, sizeof place);
+  step_place(step, place, sizeof place);
   snprintf(line, sizeof line, "    %s", place);
   put(l, s, step->thread, dim(l->color), line);
 }
@@ -183,30 +199,13 @@ static void print_steps(const story_t *s, FILE *out, int width, bool color) {
   }
   for (uint32_t i = 0; i < s->step_count; i++) {
     const step_t *step = &s->steps[i];
+    bool switches = step->kind == STEP_STOP || step->kind == STEP_GO;
     char text[300], line[320];
-    switch (step->kind) {
-      case STEP_ACCESS:
-        access_text(step, text, sizeof text);
-        put(&l, s, step->thread, "", text);
-        put_place(&l, s, step);
-        if (step->differs) put_difference(&l, s, step);
-        break;
-      case STEP_SYSCALL:
-        put(&l, s, step->thread, "", step->call);
-        put_place(&l, s, step);
-        break;
-      case STEP_STOP:
-        stop_text(step, text, sizeof text);
-        snprintf(line, sizeof line, "|| %s", text);
-        put(&l, s, step->thread, bold(color), line);
-        put_place(&l, s, step);
-        break;
-      case STEP_GO: put(&l, s, step->thread, bold(color), "|> goes on"); break;
-      case STEP_SKIPPED:
-        snprintf(line, sizeof line, "(%u more uses of %s)", step->skipped, step->memory);
-        put(&l, s, step->thread, dim(color), line);
-        break;
-    }
+    step_text(step, text, sizeof text);
+    snprintf(line, sizeof line, "%s%s", step->kind == STEP_STOP ? "|| " : step->kind == STEP_GO ? "|> " : "", text);
+    put(&l, s, step->thread, switches ? bold(color) : step->kind == STEP_SKIPPED ? dim(color) : "", line);
+    if (has_place(step)) put_place(&l, s, step);
+    if (step->differs) put_difference(&l, s, step);
   }
 }
 
@@ -242,37 +241,49 @@ static uint32_t actor_number(const story_t *s, uint32_t number) {
   return NOBODY;
 }
 
+// What became of a thread: it ended the program, or it was still there when the program hung.
+// Returns false if there is nothing to say.
+static bool end_text(const story_t *s, uint32_t i, char *out, size_t size) {
+  const actor_t *a = &s->actors[i];
+  char how[80];
+  if (i == s->culprit) {
+    if (s->outcome.exit_code & 0x7f) snprintf(out, size, "is killed by %s", signal_name((int)(s->outcome.exit_code & 0x7f)));
+    else snprintf(out, size, "ends the program with %s", outcome_text(&s->outcome, how, sizeof how));
+    return true;
+  }
+  if (s->culprit != NOBODY || s->outcome.reason == STOP_EXIT || !a->alive) return false;
+  if (a->script.function) {
+    snprintf(out, size, "%s at", a->in_system ? "waits" : "runs");
+    return true;
+  }
+  const char *called = library_function(&a->stack);
+  snprintf(out, size, "%s %s", a->in_system ? "waits in" : "runs in", called ? called : "its own code");
+  return true;
+}
+
 static void print_end(const story_t *s, FILE *out, bool color) {
-  char name[160], how[80];
+  char name[160], text[160];
   if (s->culprit != NOBODY) {
-    actor_text(s, s->culprit, name, sizeof name);
-    if (s->outcome.exit_code & 0x7f) {
-      fprintf(out, "  %s%s is killed by %s%s\n", red(color), name, signal_name((int)(s->outcome.exit_code & 0x7f)), plain(color));
-    } else {
-      fprintf(out, "  %s%s ends the program with %s%s\n", red(color), name, outcome_text(&s->outcome, how, sizeof how), plain(color));
-    }
+    end_text(s, s->culprit, text, sizeof text);
+    fprintf(out, "  %s%s %s%s\n", red(color), actor_text(s, s->culprit, name, sizeof name), text, plain(color));
     const trace_t *stack = &s->actors[s->culprit].stack;
     if (stack->count && stack->frame[stack->own].file) print_stack(stack, 0, out, "    ");
   } else if (s->outcome.reason != STOP_EXIT) {
-    const char *state = s->outcome.reason == STOP_LIMIT ? "The program keeps running and gets nowhere:"
+    const char *state = s->outcome.reason == STOP_LIMIT ? "When it was stopped:"
                         : everyone_waits(&s->outcome)   ? "Every thread waits:"
                                                         : "When its time was over:";
     fprintf(out, "  %s%s%s\n", red(color), state, plain(color));
     for (uint32_t number = 1; number <= s->actor_count; number++) {
       uint32_t i = actor_number(s, number);
-      if (i == NOBODY || !s->actors[i].alive) continue;
-      const trace_t *stack = &s->actors[i].stack;
-      const script_t *script = &s->actors[i].script;
-      if (script->function) {
-        char place[256];
-        script_text(script, place, sizeof place);
-        fprintf(out, "  %s %s at\n    %s\n", actor_text(s, i, name, sizeof name), s->actors[i].in_system ? "waits" : "runs", place);
-        continue;
+      if (i == NOBODY || !end_text(s, i, text, sizeof text)) continue;
+      const actor_t *a = &s->actors[i];
+      fprintf(out, "  %s %s\n", actor_text(s, i, name, sizeof name), text);
+      if (a->script.function) {
+        script_text(&a->script, text, sizeof text);
+        fprintf(out, "    %s\n", text);
+      } else {
+        print_stack(&a->stack, a->stack.own, out, "    ");
       }
-      const char *called = library_function(stack);
-      fprintf(out, "  %s %s %s\n", actor_text(s, i, name, sizeof name), s->actors[i].in_system ? "waits in" : "runs in",
-              called ? called : "its own code");
-      print_stack(stack, stack->own, out, "    ");
     }
   }
 }
@@ -313,6 +324,14 @@ void json_string(FILE *out, const char *text) {
   fputc('"', out);
 }
 
+static void json_place(FILE *out, const char *key, const trace_t *t, const script_t *script) {
+  char place[256];
+  if (script && script->function) script_text(script, place, sizeof place);
+  else place_text(t, place, sizeof place);
+  fprintf(out, ",\"%s\":", key);
+  json_string(out, place);
+}
+
 static void json_stack(FILE *out, const trace_t *t) {
   fprintf(out, "[");
   for (uint32_t i = 0; i < t->count; i++) {
@@ -345,7 +364,7 @@ void story_print_json(const story_t *s, FILE *out) {
   static const char *const kinds[] = {"access", "system-call", "stop", "continue", "skipped"};
   static const char *const whys[] = {"forced", "passed-over", "woke-another", "yield", "tick"};
   static const char *const accesses[] = {"read", "write", "atomic-read", "atomic"};
-  char text[80];
+  char text[300];
   fprintf(out, "{\"outcome\":");
   json_string(out, outcome_text(&s->outcome, text, sizeof text));
   fprintf(out, ",\"signal\":%d,\"exit_code\":%d,\"hangs\":%s,\"threads\":[", s->outcome.reason == STOP_EXIT ? (int)(s->outcome.exit_code & 0x7f) : 0,
@@ -359,13 +378,21 @@ void story_print_json(const story_t *s, FILE *out) {
     fprintf(out, ",\"process\":%d,\"alive\":%s,\"waits\":%s,\"ends_the_program\":%s,\"stack\":", a->process,
             a->alive ? "true" : "false", a->alive && a->in_system ? "true" : "false", i == s->culprit ? "true" : "false");
     json_stack(out, &a->stack);
+    if (end_text(s, i, text, sizeof text)) {
+      fprintf(out, ",\"text\":");
+      json_string(out, text);
+      json_place(out, "place", &a->stack, &a->script);
+    }
     if (s->scripted) json_script(out, &a->script);
     fprintf(out, "}");
   }
   fprintf(out, "],\"steps\":[");
   for (uint32_t i = 0; i < s->step_count; i++) {
     const step_t *t = &s->steps[i];
-    fprintf(out, "%s{\"step\":\"%s\",\"thread\":%u", i ? "," : "", kinds[t->kind], s->actors[t->thread].number);
+    fprintf(out, "%s{\"step\":\"%s\",\"thread\":%u,\"text\":", i ? "," : "", kinds[t->kind], s->actors[t->thread].number);
+    step_text(t, text, sizeof text);
+    json_string(out, text);
+    if (has_place(t)) json_place(out, "place", &t->stack, &t->script);
     if (t->kind == STEP_STOP) fprintf(out, ",\"reason\":\"%s\",\"delay_ns\":%llu", whys[t->why], (unsigned long long)t->delay);
     if (t->kind == STEP_SYSCALL) fprintf(out, ",\"call\":"), json_string(out, t->call);
     if (t->kind == STEP_SKIPPED) fprintf(out, ",\"count\":%u,\"memory\":", t->skipped), json_string(out, t->memory);
@@ -378,10 +405,11 @@ void story_print_json(const story_t *s, FILE *out) {
         fprintf(out, ",\"expected\":{\"value\":%llu,\"written_by\":%u,\"stack\":", (unsigned long long)t->expected,
                 t->writer == NOBODY ? 0 : s->actors[t->writer].number);
         json_stack(out, &t->writer_stack);
+        if (t->writer != NOBODY) json_place(out, "place", &t->writer_stack, NULL);
         fprintf(out, "}");
       }
     }
-    if (t->kind == STEP_ACCESS || t->kind == STEP_STOP || t->kind == STEP_SYSCALL) {
+    if (has_place(t)) {
       fprintf(out, ",\"stack\":");
       json_stack(out, &t->stack);
     }
@@ -394,7 +422,12 @@ void story_print_json(const story_t *s, FILE *out) {
     fprintf(out, "%s{\"name\":\"%c\",\"size\":%llu,\"allocated_by\":%u,\"stack\":", i ? "," : "", 'A' + (int)i,
             (unsigned long long)p->size, s->actors[p->maker].number);
     json_stack(out, &p->made_at);
-    if (p->freer != NOBODY) fprintf(out, ",\"freed_by\":%u,\"freed_stack\":", s->actors[p->freer].number), json_stack(out, &p->freed_at);
+    json_place(out, "place", &p->made_at, NULL);
+    if (p->freer != NOBODY) {
+      fprintf(out, ",\"freed_by\":%u,\"freed_stack\":", s->actors[p->freer].number);
+      json_stack(out, &p->freed_at);
+      json_place(out, "freed_place", &p->freed_at, NULL);
+    }
     fprintf(out, "}");
   }
   fprintf(out, "],\"output\":");

@@ -10,6 +10,7 @@ typedef struct {
   enum stop_reason reason;
   int64_t exit_code;      // as wait() reports it
   uint64_t instructions;
+  uint64_t time;          // on the machine's clock
   uint64_t path;          // hash of who ran in what order
   uint64_t choices;       // how often there was more than one thread to choose from
   uint64_t quiet;         // for how long no thread had run at the end, on the machine's clock
@@ -21,8 +22,10 @@ typedef struct {
   uint64_t start_count, start_time;  // the moment before the test runs
   uint64_t skipped;       // instructions from there to `start`
   points_t points;
+  // A run that goes beyond one of these hangs.
   uint64_t instruction_limit;
   uint64_t time_limit;    // on the machine's clock, in nanoseconds
+  uint64_t rule_limit;    // after so many instructions the rule of a plan ends
   int workers;
 } box_t;
 
@@ -40,6 +43,11 @@ void box_skip_start(box_t *b);
 
 // Runs the test once from the start.
 outcome_t box_run(box_t *b, const plan_t *plan);
+
+// Sets the limits, now that it is known what the default order needs. A rule may slow a program
+// down as much as it likes, but then it ends, and the plain default order gets as much work and
+// time once more. Whatever does not finish then is not slow, it hangs.
+void box_set_limits(box_t *b, uint64_t instructions, uint64_t time);
 bool outcome_fails(const outcome_t *o);
 bool outcome_same(const outcome_t *a, const outcome_t *b);
 

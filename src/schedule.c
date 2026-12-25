@@ -82,7 +82,7 @@ void schedule_follow(schedule_t *s, const plan_t *plan) {
   s->choices = s->path = 0;
   s->held = NOBODY;
   s->favoured = 0;
-  s->passed = false;
+  s->passed = s->rule_over = false;
   s->random = plan->seed;
   s->lowest = 0;
   s->highest = INT64_MAX / 2;
@@ -102,7 +102,7 @@ void schedule_follow(schedule_t *s, const plan_t *plan) {
 }
 
 static bool list_is_over(const schedule_t *s) { return s->plan.handover && s->choices >= s->plan.handover; }
-static bool rule_applies(const schedule_t *s) { return !s->plan.handover || list_is_over(s); }
+static bool rule_applies(const schedule_t *s) { return !s->rule_over && (!s->plan.handover || list_is_over(s)); }
 
 static const departure_t *find_departure(const schedule_t *s, uint32_t thread, uint32_t why, uint32_t point, uint32_t count) {
   if (!s->plan.count || list_is_over(s)) return NULL;
@@ -287,6 +287,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   }
 
   if (!s->begun_at) s->begun_at = m->cpu.icount;
+  if (m->cpu.icount >= s->rule_end) s->rule_over = true;
   s->choices++;
   bool gives_way = why == WHY_POINT || why == WHY_YIELD || (why == WHY_TICK && last->ticks >= SPINNING);
   uint32_t dull = can_go_on && (!gives_way || why == WHY_POINT) ? s->last : next_in_order(runnable, n, s->last);

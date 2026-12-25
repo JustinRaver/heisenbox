@@ -141,6 +141,8 @@ typedef struct {
   uint32_t held_at;       // the memory that it is about to touch
   uint32_t favoured;      // the thread that is to run now, by name or kind, or 0
   bool passed;            // it has happened just now
+  uint64_t rule_end;      // the instruction count at which the rule ends
+  bool rule_over;
   map_t list_index;
 
   // What happened since the last choice.

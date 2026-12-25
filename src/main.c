@@ -49,7 +49,8 @@ static const char USAGE[] =
     "How to search\n"
     "  --schedules N         give up after N schedules (10000)\n"
     "  --time SECONDS        give up after this time\n"
-    "  --timeout SECONDS     a run that takes longer hangs (60; waiting costs no real time)\n"
+    "  --timeout SECONDS     a run that takes so much longer than the first hangs (60, or 10 of\n"
+    "                        pure work; waiting costs no real time)\n"
     "  --pause SECONDS       threads may be stopped for so long, so that timers expire (1)\n"
     "  --seed N              another sequence of random schedules (1)\n"
     "  --workers N           processes to use (one per processor)\n"
@@ -87,6 +88,7 @@ typedef struct {
   enum strategy strategy;
   uint64_t memory, schedules, seed;
   double time, timeout, pause;
+  bool timeout_given;
   int workers;
   bool json, verbose;
   char **command;
@@ -130,12 +132,18 @@ static options_t read_options(int argc, char **argv) {
         if (o.env_count == 256) fail(EXIT_USAGE, "too many --env options");
         o.env[o.env_count++] = optarg;
         break;
-      case 'd': o.dir = optarg; break;
+      case 'd':
+        if (*optarg != '/') fail(EXIT_USAGE, "--dir is a directory in the box, such as /box, not '%s'", optarg);
+        o.dir = optarg;
+        break;
       case 'u': o.user = optarg; break;
       case 'm': o.memory = (uint64_t)number(name, optarg, 128) << 20; break;
       case 'n': o.schedules = (uint64_t)number(name, optarg, 1); break;
       case 't': o.time = number(name, optarg, 0.001); break;
-      case 'T': o.timeout = number(name, optarg, 0.001); break;
+      case 'T':
+        o.timeout = number(name, optarg, 0.001);
+        o.timeout_given = true;
+        break;
       case 'p': o.pause = number(name, optarg, 0); break;
       case 'S': o.seed = (uint64_t)number(name, optarg, 0); break;
       case 'w': o.workers = (int)number(name, optarg, 1); break;
@@ -422,6 +430,12 @@ static void check_started(box_t *b, const outcome_t *o) {
   exit(EXIT_USAGE);
 }
 
+// An instruction takes a nanosecond in the box, so work counts as time.
+static void set_timeout(box_t *b, const options_t *o) {
+  b->time_limit = (uint64_t)(o->timeout * 1e9);
+  if (o->timeout_given) b->instruction_limit = b->time_limit;
+}
+
 // ---- commands ----
 
 static void print_failure(const story_t *story, const char *headline) {
@@ -461,7 +475,7 @@ static int test(options_t *o) {
   progress("starting the box");
   box_t b;
   box_init(&b, start_box(&w, &guest, o->verbose), o->workers);
-  b.time_limit = (uint64_t)(o->timeout * 1e9);
+  set_timeout(&b, o);
 
   search_t s;
   failure_t failure = {0};
@@ -543,7 +557,7 @@ static int run(options_t *o) {
   machine_t *m = start_box(&w, &guest, o->verbose);
   box_t b;
   box_init(&b, m, 1);
-  b.time_limit = (uint64_t)(o->timeout * 1e9);
+  set_timeout(&b, o);
   double before = now();
   outcome_t outcome = box_run(&b, &(plan_t){0});
   double took = now() - before;
