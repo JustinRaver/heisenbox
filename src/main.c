@@ -22,7 +22,7 @@
 #include "search.h"
 #include "world.h"
 
-#define VERSION "0.1.0"
+#define VERSION "1.0.0"
 
 enum { EXIT_FOUND = 1, EXIT_USAGE = 2, EXIT_BROKEN = 3 };
 

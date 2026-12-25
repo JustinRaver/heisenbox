@@ -3,16 +3,14 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: The seeds to try, as a JSON list
-        default: '[1, 2, 3, 4, 5]'
+        description: The seeds to try, as a JSON list. The search was tuned with 1 to 20.
+        default: '[101, 102, 103, 104, 105]'
 permissions:
   contents: read
 
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
-    with:
-      without-macos: true
 
   programs:
     runs-on: ubuntu-24.04

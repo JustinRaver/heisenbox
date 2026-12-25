@@ -9,8 +9,15 @@ jobs:
     permissions:
       contents: read
 
-  release:
+  macos:
     needs: ci
+    uses: ./.github/workflows/macos.yml
+    permissions:
+      actions: read
+      contents: read
+
+  release:
+    needs: macos
     runs-on: ubuntu-24.04
     permissions:
       contents: write

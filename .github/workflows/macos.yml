@@ -1,0 +1,36 @@
+# Not part of CI: GitHub sometimes has no Mac for a job, and nothing else should wait for one.
+name: macOS
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_call:
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  macos:
+    name: macos-arm64, the same machine as on Linux
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{guest,states-*}'
+          path: artifacts
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Build and test
+        run: |
+          mkdir build && cp artifacts/guest/guest.img build/
+          make -s test CFLAGS="-O2 -g -mmacosx-version-min=13.0"
+          for other in artifacts/states-*/states.txt; do diff build/states.txt "$other"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: heisenbox-macos-arm64
+          path: heisenbox
