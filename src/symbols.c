@@ -714,3 +714,12 @@ bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uin
   *size = object->end - object->start;
   return true;
 }
+
+bool symbols_find_object(const symbols_t *s, const char *name, uint64_t *address) {
+  for (size_t i = 0; i < s->objects.count; i++) {
+    if (strcmp(s->object_names.list[s->objects.list[i].item].raw, name)) continue;
+    *address = s->objects.list[i].start;
+    return true;
+  }
+  return false;
+}

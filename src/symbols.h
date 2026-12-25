@@ -39,4 +39,7 @@ uint32_t symbols_frames(symbols_t *s, uint64_t address, place_t *out, uint32_t m
 // The data object that contains the address. False if none does.
 bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uint64_t *offset, uint64_t *size);
 
+// The address of the data object with this name. False if there is none.
+bool symbols_find_object(const symbols_t *s, const char *name, uint64_t *address);
+
 #endif
