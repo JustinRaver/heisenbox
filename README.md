@@ -84,7 +84,8 @@ curl -L https://github.com/JustinRaver/heisenbox/releases/latest/download/heisen
 export PATH="$PWD/heisenbox-macos-arm64:$PATH"
 ```
 
-The folder contains the program and `guest.img`, the Linux for the box. Nothing else has to be installed.
+The folder contains the program and `guest.img`, the Linux for the box. Nothing else has to be installed. macOS blocks
+the program if you download the file with a browser; `xattr -dr com.apple.quarantine heisenbox-macos-arm64` permits it.
 
 ### Build the program for the box
 
