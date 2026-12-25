@@ -247,10 +247,28 @@ encoded names of C++ and Rust (`src/demangle.c`). These readers treat the files 
 Most accesses happen inside of libraries. The story names the line of the program that led there,
 followed by the library function: `main.c:31 replace, in free`.
 
-A program in Python has two answers to the question where a thread is. `src/python.c` finds the
-interpreter's own frames in the memory of the machine, with the help of the table of offsets that
-Python publishes for debuggers, and the story names lines of Python. That works for releases
-3.13 to 3.15 with the global lock.
+### Python, line by line
+
+An interpreter uses its own memory all the time, so a story told in these accesses says little about
+the program. For a program in Python the steps of the story are lines (`src/python.c`). That works for
+CPython 3.13 to 3.15 with the global lock.
+
+CPython keeps a chain of frames for each thread, and in each frame the address of the instruction
+that comes next. It publishes a table with the offsets of these fields, for debuggers. heisenbox finds
+this table in the memory of the machine. While the failure runs under observation, heisenbox watches
+these few words, and the table of lines in the code object turns each new address into a line. Nothing
+is loaded into the interpreter, and the program does not run differently.
+
+- Lines of the standard library and of installed packages are left out. The line of the program that
+  called them gets their name: `pool.py:33 <module>, in Thread.start`.
+- Where a thread first goes another way than in the run that passes, the story names the line that
+  comes there instead.
+- Up to 48 lines are all shown. Of more lines the story keeps those around the stops, around the
+  differences and at the end, and says how many it leaves out.
+
+`tests/python_truth.py` runs small programs with calls, generators, classes, threads, futures,
+coroutines, processes and recursion twice: once under Python's own `sys.settrace`, and once so that
+heisenbox tells the story. Each thread has to go over the same lines in the same order.
 
 ## The file
 
@@ -278,7 +296,8 @@ tail calls of WebAssembly 3 and is about half as fast there.
   The state of the whole machine must be the same,
 - the symbol readers with 68,000 damaged files,
 - small programs with known faults, whose whole story is checked,
-- the stories of random programs that know the truth about themselves (see above),
+- the stories of random programs that know the truth about themselves, and the lines of Python
+  programs (see above),
 - the final states of all these failures, which must be the same on all three platforms.
 
 Another job builds everything with AddressSanitizer and UndefinedBehaviorSanitizer.

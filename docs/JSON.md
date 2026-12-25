@@ -86,6 +86,8 @@ A step can have `place` (a string such as `counter.c:9 spend`) and `stack` (an a
 | `stop` | the thread was stopped | `reason`: `forced`, `passed-over`, `woke-another`, `yield` or `tick`; `delay_ns`: time that passes at once |
 | `continue` | the thread goes on | none |
 | `skipped` | accesses that are not shown | `count`: number; `memory`: string |
+| `line` | the thread begins a line of Python | `script`: which line; `source`: its text, null if the file cannot be read; `passing_run_goes_on`: see below |
+| `skipped-lines` | lines of Python that are not shown | `count`: number |
 
 Fields of an `access` step:
 
@@ -142,6 +144,10 @@ The innermost frame comes first.
 ### `script`
 
 If a Python interpreter ran, each thread and each step also has `script`. It is null, or `{"file": string, "line": number, "function": string}`: where the thread stood in its Python code.
+
+That is a line of your own scripts, if one of them has called what runs there. `called` is then the function of Python's library that it has called. A `line` step always has a `script`. If a run that passes goes on with another line there, `passing_run_goes_on` says with which one, in the same form.
+
+Lines are known for CPython 3.13 to 3.15 with its global lock.
 
 ## Large numbers
 
