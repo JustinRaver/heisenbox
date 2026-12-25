@@ -6,7 +6,7 @@
 --state writes the hash of the machine at the end of each failure to a file, so that
 different computers can be compared.
 """
-import concurrent.futures, io, json, os, pathlib, re, shutil, signal, subprocess, sys, tarfile, tempfile
+import concurrent.futures, io, json, os, pathlib, pty, re, shutil, signal, subprocess, sys, tarfile, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 HEISENBOX = HERE.parent / 'heisenbox'
@@ -485,6 +485,34 @@ def no_python_no_script(box):
 
 
 @test
+def time_is_over_before_the_search(box):
+    box.refuses('test', '--time', 0.001, './queue', because='the time was over after the default order')
+    result = box.call('test', '--time', 0.001, '--schedules', 1, './queue')
+    equal((result.returncode, result.stdout.split(',')[0]), (0, 'No failure in 1 schedule (1 of them different)'))
+
+
+@test
+def nothing_to_rearrange(box):
+    alone = 'never had two threads that could run at the same time'
+    result = box.call('test', '--schedules', 50, './show')
+    assert result.returncode == 0 and alone in ' '.join(result.stdout.split()), result
+    assert 'No failure in 50 schedules (1 of them different)' in result.stdout, result.stdout
+    assert alone not in ' '.join(box.call('test', '--schedules', 50, './queue').stdout.split())
+
+
+@test
+def lines_fit_and_a_large_file_says_so(box):
+    shown = box.call('test', './counter').stdout
+    headline = shown.split('\n\n')[0].split('\n')
+    assert len(headline) == 2 and all(len(line) <= 100 and not line.startswith(' ') for line in headline), headline
+    assert shown.endswith('Run it again: heisenbox replay counter.world\n'), shown
+    (box.folder / 'large').write_bytes(bytes(3 << 20))
+    shown = box.call('test', '--add', 'large', './counter').stdout
+    size = round((box.folder / 'counter.world').stat().st_size / (1 << 20))
+    assert shown.endswith(f'Run it again: heisenbox replay counter.world ({size} MB, the whole box is in it)\n'), shown
+
+
+@test
 def says_what_is_wrong(box):
     box.refuses('test', '.', because='. is a directory, not a program')
     box.refuses('./counter', because="there is no command './counter'. Try 'heisenbox test ./counter'.")
@@ -519,6 +547,27 @@ def a_signal_while_the_image_is_read(box):
     for number in (signal.SIGINT, signal.SIGTERM):
         result, calls = with_docker(box, script, SIGNAL=str(int(number)), NEVER=str(box.folder / 'never'))
         equal((result.returncode, calls), (-number, ['create', 'export', 'rm']))
+
+
+def on_a_terminal(box, *arguments):
+    screen, end = pty.openpty()
+    with subprocess.Popen([HEISENBOX, *arguments], cwd=box.folder, stdout=subprocess.DEVNULL, stderr=end) as process:
+        os.close(end)
+        shown = b''
+        try:
+            while part := os.read(screen, 4096):
+                shown += part
+        except OSError:  # Linux reports the closed terminal as an error
+            pass
+    os.close(screen)
+    return shown.decode()
+
+
+@test
+def says_what_it_is_doing(box):
+    assert 'explaining the failure' in on_a_terminal(box, 'test', './counter')
+    assert 'running the failure again under observation' in on_a_terminal(box, 'replay', 'counter.world')
+    equal(box.call('replay', 'counter.world').stderr, '')
 
 
 def run(function):

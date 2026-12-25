@@ -464,6 +464,33 @@ static void progress(const char *format, ...) {
   va_end(args);
 }
 
+static const char *plural(uint64_t n, const char *one, const char *many) { return n == 1 ? one : many; }
+
+static int characters(const char *text, size_t size) {
+  int count = 0;
+  for (size_t i = 0; i < size; i++) count += (text[i] & 0xc0) != 0x80;
+  return count;
+}
+
+// Breaks between words, so that no line is wider than the terminal.
+static void print_wrapped(int indent, const char *format, ...) {
+  char text[1024];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(text, sizeof text, format, args);
+  va_end(args);
+  int width = terminal_width(), column = 0;
+  for (const char *word = text; *word;) {
+    size_t size = strcspn(word, " ");
+    int length = characters(word, size);
+    if (column && column + 1 + length > width) printf("\n"), column = 0;
+    printf("%*s%.*s", column ? 1 : indent, "", (int)size, word);
+    column += (column ? 1 : indent) + length;
+    word += size + strspn(word + size, " ");
+  }
+  printf("\n");
+}
+
 // Runs a saved failure from the very beginning, in a machine of its own.
 static story_t *explain_world(const world_t *w, const text_t *guest, const options_t *o) {
   box_t b;
@@ -497,7 +524,9 @@ static void set_timeout(box_t *b, const options_t *o) {
 
 static void print_failure(const story_t *story, const char *headline) {
   bool color = use_color();
-  printf("%s%s%s\n\n", color ? "\033[1;31m" : "", headline, color ? "\033[0m" : "");
+  printf("%s", color ? "\033[1;31m" : "");
+  print_wrapped(0, "%s", headline);
+  printf("%s\n", color ? "\033[0m" : "");
   story_print(story, stdout, terminal_width() - 4, color);
 }
 
@@ -509,11 +538,15 @@ static void print_found(const failure_t *f, const story_t *story, const char *pa
     snprintf(headline, sizeof headline, "Fails in the default order already, without a forced switch: %s.", how);
   } else {
     snprintf(headline, sizeof headline, "Fails: %s. Found with schedule %llu, after %.1f s. %u %s to make it happen every time:", how,
-             (unsigned long long)f->number, seconds, needed, needed == 1 ? "decision is enough" : "decisions are needed");
+             (unsigned long long)f->number, seconds, needed, plural(needed, "decision is enough", "decisions are needed"));
   }
   print_failure(story, headline);
   if (!f->number && (f->outcome.reason == STOP_LIMIT || f->outcome.reason == STOP_LATE)) printf("\n  If it is only slow, give it more time with --timeout.\n");
-  printf("\n  Run it again: heisenbox replay %s\n", path);
+  printf("\n  Run it again: heisenbox replay %s", path);
+  struct stat saved;
+  if (!stat(path, &saved) && saved.st_size >= 1 << 20)
+    printf(" (%llu MB, the whole box is in it)", (unsigned long long)(saved.st_size + (1 << 19)) >> 20);
+  printf("\n");
 }
 
 static void print_statistics(const search_t *s, double total) {
@@ -541,16 +574,23 @@ static int test(options_t *o) {
   bool found;
   do {
     found = search_step(&s, o->schedules - s.done, &failure);
-    progress("%llu %s, %.0f s", (unsigned long long)s.done, s.done == 1 ? "schedule" : "schedules", now() - start);
+    progress("%llu %s, %.0f s", (unsigned long long)s.done, plural(s.done, "schedule", "schedules"), now() - start);
   } while (!found && s.done < o->schedules && (!o->time || now() - start < o->time));
+  if (!found && s.done == 1 && o->schedules > 1) {
+    progress("");
+    fail(EXIT_BROKEN, "the time was over after the default order, before any other schedule was tried; give it more with --time");
+  }
   double searched = now() - start;
   if (found) check_started(&b, &failure.outcome);
 
   char path[4096];
   story_t *story = NULL;
   if (found) {
-    progress("schedule %llu fails; looking for the shortest one", (unsigned long long)failure.number);
-    if (failure.number) shrink(&s, &failure);
+    if (failure.number) {
+      progress("schedule %llu fails; looking for the shortest one", (unsigned long long)failure.number);
+      shrink(&s, &failure);
+    }
+    progress("explaining the failure");
     w.points = b.points;
     w.departures = failure.departures;
     w.instruction_limit = b.instruction_limit;
@@ -577,9 +617,13 @@ static int test(options_t *o) {
   } else if (found) {
     print_found(&failure, story, path, searched);
   } else {
-    printf("No failure in %llu schedules (%llu of them different), %.1f s.\n", (unsigned long long)s.done, (unsigned long long)s.different, now() - start);
-    printf("  %u places where threads may meet; %llu of %llu possible single switches there were tried.\n", b.points.count,
-           (unsigned long long)s.tried.used, (unsigned long long)s.singles);
+    printf("No failure in %llu %s (%llu of them different), %.1f s.\n", (unsigned long long)s.done, plural(s.done, "schedule", "schedules"),
+           (unsigned long long)s.different, now() - start);
+    printf("  %u %s where threads may meet; %llu of %llu possible single %s there %s tried.\n", b.points.count,
+           plural(b.points.count, "place", "places"), (unsigned long long)s.tried.used, (unsigned long long)s.singles,
+           plural(s.singles, "switch", "switches"), plural(s.singles, "was", "were"));
+    if (!s.choices && s.different == 1)
+      print_wrapped(2, "The program never had two threads that could run at the same time, so there was nothing to rearrange.");
   }
   if (story) story_free(story);
   return found ? EXIT_FOUND : 0;
@@ -591,7 +635,9 @@ static int replay(options_t *o) {
   const char *problem = world_load(&w, o->command[0]);
   if (problem) fail(EXIT_USAGE, "%s: %s", o->command[0], problem);
   if (w.guest != hash_of(&guest)) fail(EXIT_BROKEN, "%s was saved with another guest.img", o->command[0]);
+  progress("running the failure again under observation");
   story_t *story = explain_world(&w, &guest, o);
+  progress("");
   bool fails = outcome_fails(&story->outcome);
   if (o->json) {
     printf("{\"command\":");
