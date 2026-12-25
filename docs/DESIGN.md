@@ -248,7 +248,9 @@ files as hostile.
 A variable with a structure or an array in it is named down to the member or element that has all the
 bytes of the access: `queue.items[2].id` (`src/fields.c`). Where that is not certain, the name ends and
 an offset follows, as in `box.mutex+4`: at a union, at bit-fields, at members that belong to the
-library, at the strings, slices and maps of Go, and in Rust.
+library, at the strings, slices and maps of Go, and in Rust. `tests/layouts.py` checks this with random
+C and C++ types: the compiler writes down where it has put each member, and the names of random bytes
+have to agree with that.
 
 Most accesses happen inside of libraries. The story names the line of the program that led there,
 followed by the library function: `main.c:31 replace, in free`.
@@ -302,8 +304,8 @@ tail calls of WebAssembly 3 and is about half as fast there.
   The state of the whole machine must be the same,
 - the symbol readers with 100,000 damaged files,
 - small programs with known faults, whose whole story is checked,
-- the stories of random programs that know the truth about themselves, and the lines of Python
-  programs (see above),
+- the stories of random programs that know the truth about themselves, the names of members in random
+  types, and the lines of Python programs (see above),
 - the final states of all these failures, which must be the same on all three platforms.
 
 Another job builds everything with AddressSanitizer and UndefinedBehaviorSanitizer.

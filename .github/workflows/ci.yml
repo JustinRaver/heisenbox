@@ -112,7 +112,7 @@ jobs:
           path: build/site
 
   explanations:
-    name: random programs, whose explanations have to be true
+    name: random programs, whose explanations and names have to be true
     needs: linux
     runs-on: ubuntu-24.04-arm
     steps:
@@ -124,9 +124,13 @@ jobs:
           install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
           cp artifacts/guest/guest.img .
           docker build -q -t heisenbox-toolchain guest
-          python3 tests/truth.py --programs 60 --seeds 2
           python3 -m venv tools && tools/bin/pip install -q ziglang
-          python3 tests/truth.py --programs 60 --seeds 2 --seed 2 --zig "$PWD/tools/bin/python -m ziglang"
+          zig="$PWD/tools/bin/python -m ziglang"
+          python3 tests/truth.py --programs 60 --seeds 2
+          python3 tests/truth.py --programs 60 --seeds 2 --seed 2 --zig "$zig"
+          make -s -j4 build/layouts_test CC="$zig cc"
+          python3 tests/layouts.py --programs 150
+          python3 tests/layouts.py --programs 150 --seed 2 --zig "$zig"
 
   python:
     name: lines of Python, compared with Python's own trace

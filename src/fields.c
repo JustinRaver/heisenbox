@@ -256,7 +256,8 @@ static bool member_location(const die_t *die, uint64_t *out) {
   return !c.bad && !left(&c);
 }
 
-// Before version 4 the bits are counted from the highest one of the unit that holds them.
+// Before version 4 the bits are counted down from the highest one of the unit that holds them. The number is negative
+// for a packed field that goes beyond this unit.
 static bool bit_field_start(fields_t *f, const die_t *die, uint64_t type, uint64_t bits, uint64_t *out) {
   if (die->values[DATA_BIT_OFFSET].form) return dwarf_constant(die->values[DATA_BIT_OFFSET], out);
   uint64_t location, unit, above;
@@ -265,8 +266,9 @@ static bool bit_field_start(fields_t *f, const die_t *die, uint64_t type, uint64
   if (!die->values[BIT_OFFSET].form) return true;
   if (!dwarf_constant(die->values[BIT_OFFSET], &above)) return false;
   if (!dwarf_constant(die->values[BYTE_SIZE], &unit)) unit = size_of(f, type);
-  if (unit > 16 || !within(above, bits, 8 * unit)) return false;
-  *out += 8 * unit - above - bits;
+  uint64_t end = 8 * unit - above;
+  if (unit > 16 || end > 8 * 32 || end < bits) return false;
+  *out += end - bits;
   return true;
 }
 
