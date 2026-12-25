@@ -1,0 +1,15 @@
+{
+  "name": "heisenbox",
+  "description": "Finds the order of threads that makes a program fail, and repeats it every time.",
+  "owner": {
+    "name": "Justin Raver",
+    "url": "https://github.com/JustinRaver"
+  },
+  "plugins": [
+    {
+      "name": "heisenbox",
+      "source": "./",
+      "description": "Finds the order of threads that makes a program fail, and repeats it every time."
+    }
+  ]
+}

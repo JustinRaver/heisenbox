@@ -178,6 +178,18 @@ The exit code is 1 if a failure was found and 0 if not. The search does the same
 of processors, so it can run in continuous integration without being flaky itself. `--json` prints the whole story for
 tools and coding agents ([docs/JSON.md](docs/JSON.md)). `heisenbox --help` lists all options.
 
+### For coding agents
+
+[skills/heisenbox](skills/heisenbox/SKILL.md) tells an agent when to use heisenbox, how to build a program for the box,
+how to read the story, and how to check the repair. In Claude Code:
+
+```
+/plugin marketplace add JustinRaver/heisenbox
+/plugin install heisenbox@heisenbox
+```
+
+Other agents that know [skills](https://agentskills.io) can use the same folder.
+
 ## How it works
 
 - **A computer without coincidence.** An interpreter for RISC-V that executes almost a billion instructions per second

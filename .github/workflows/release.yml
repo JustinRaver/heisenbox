@@ -35,7 +35,7 @@ jobs:
             install -m 755 "artifacts/heisenbox-$platform/heisenbox" "$folder/"
             cp artifacts/guest/guest.img LICENSE "$folder/"
             # The files that it links to are not in the archive.
-            sed -E "s#\]\(((docs|tests|examples|bench|guest)[^)]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)#g" README.md > "$folder/README.md"
+            sed -E "s#\]\(((docs|tests|examples|bench|guest|skills)[^)]*)\)#](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)#g" README.md > "$folder/README.md"
             cp guest/LICENSE "$folder/LICENSE.guest"
             tar -czf "release/$folder.tar.gz" "$folder"
           done
