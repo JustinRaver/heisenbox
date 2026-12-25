@@ -6,7 +6,7 @@
 
 #include "machine.h"
 
-enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD };
+enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER };
 
 // A thread that keeps the processor for so many clock ticks (of 1 ms) while others want it is
 // probably waiting for one of them in a loop.
@@ -131,8 +131,11 @@ static void thread_created(schedule_t *s, uint64_t task, int32_t pid, int32_t pr
 // The agent is about to run the test. From here on the box decides.
 void schedule_start(schedule_t *s) {
   s->started = true;
-  for (uint32_t i = 0; i < s->thread_count; i++)
+  s->older = s->thread_count;
+  for (uint32_t i = 0; i < s->thread_count; i++) {
     if (s->threads[i].system) s->last = i;
+    s->threads[i].gone = s->threads[i].ended;
+  }
 }
 
 void schedule_save(const schedule_t *s, schedule_saved_t *saved) {
@@ -140,6 +143,7 @@ void schedule_save(const schedule_t *s, schedule_saved_t *saved) {
                               .started = s->started, .yielded = s->yielded, .woke = s->woke, .begun_at = s->begun_at};
   if (!saved->threads) abort();
   memcpy(saved->threads, s->threads, s->thread_count * sizeof *s->threads);
+  memcpy(saved->timers, s->timers, sizeof s->timers);
 }
 
 void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
@@ -154,10 +158,17 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->begun_at = saved->begun_at;
   map_clear(&s->by_task);
   for (uint32_t i = 0; i < s->thread_count; i++) *map_put(&s->by_task, s->threads[i].task) = i + 1;
+  memcpy(s->timers, saved->timers, sizeof s->timers);
   s->interrupted = false;
   s->yielded = saved->yielded;
   s->woke = saved->woke;
   s->delay = 0;
+}
+
+static void timer_started(schedule_t *s, uint64_t ns) {
+  if (!s->started || !ns) return;
+  uint64_t *longest = &s->timers[63 - __builtin_clzll(ns)];
+  if (ns > *longest) *longest = ns;
 }
 
 void schedule_event(machine_t *m, const uint64_t *arg) {
@@ -174,6 +185,7 @@ void schedule_event(machine_t *m, const uint64_t *arg) {
       if (t && !t->system) s->woke = true;
       break;
     case EVENT_YIELD: s->yielded = true; break;
+    case EVENT_TIMER: timer_started(s, arg[2]); break;
     case EVENT_EXEC: machine_program_started(m, t); break;
     case EVENT_MMAP: machine_program_mapped(m, t, arg[2], arg[3], arg[4], arg[5]); break;
   }
@@ -268,8 +280,8 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   *made = (choice_t){.why = why, .from = s->last, .dull = runnable[0]};
   if (why == WHY_TICK) last->ticks++;
   if (n == 1) {
-    // Nothing to choose. A delay still has to be written down.
-    if (s->record && s->interrupted && s->delay)
+    // Nothing to choose, but being stopped takes time as well.
+    if (s->record && s->interrupted)
       log_departure(s, (departure_t){last->name, last->name, WHY_POINT, s->point, s->hits[(size_t)s->last * s->point_count + s->point], s->delay});
     return runnable[0];
   }
@@ -287,7 +299,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   for (uint32_t i = 0; d && i < n; i++)
     if (s->threads[runnable[i]].name == d->next) choice = runnable[i];
   s->path = mix(s->path, mix(departure_key(last->name, why, point, count), s->threads[choice].name));
-  if (s->record && (choice != dull || (why == WHY_POINT && s->delay)))
+  if (s->record && (choice != dull || why == WHY_POINT))
     log_departure(s, (departure_t){last->name, s->threads[choice].name, why, point, count, why == WHY_POINT ? s->delay : 0});
   made->dull = dull;
   return choice;
@@ -326,6 +338,15 @@ int64_t schedule_choose(machine_t *m, uint64_t pa, uint64_t count) {
 
 // ---- points, met by the processor ----
 
+// The eight bytes that the instruction at a point is about to touch.
+static uint32_t touched_place(cpu_t *c, const behind_t *b, const op_t *op) {
+  if (b->touch == TOUCH_KERNEL) return NOBODY;
+  uint64_t va = c->x[op->rs1] + (b->touch == TOUCH_ATOMIC ? 0 : (uint64_t)(int64_t)op->imm), pa;
+  const tlb_entry_t *e = &c->data->read[TLB_INDEX(va)];
+  if (e->tag == (va & PAGE_MASK)) return (uint32_t)((va + e->add - (uint64_t)c->ram) >> 3);
+  return cpu_translate_quiet(c, c->satp, va, &pa) ? (uint32_t)((pa - RAM_BASE) >> 3) : NOBODY;
+}
+
 // The instruction at the point is about to be executed.
 static void note_touch(cpu_t *c, const behind_t *b, const op_t *op, uint32_t thread) {
   coverage_t *v = c->m->schedule.coverage;
@@ -334,16 +355,12 @@ static void note_touch(cpu_t *c, const behind_t *b, const op_t *op, uint32_t thr
     coverage_touch(v, NEVER, thread, UINT32_MAX - (uint32_t)c->x[17], true);
     return;
   }
-  uint64_t va = c->x[op->rs1] + (b->touch == TOUCH_ATOMIC ? 0 : (uint64_t)(int64_t)op->imm), pa;
-  const tlb_entry_t *e = &c->data->read[TLB_INDEX(va)];
-  if (e->tag == (va & PAGE_MASK)) pa = va + e->add - (uint64_t)c->ram;
-  else if (cpu_translate_quiet(c, c->satp, va, &pa)) pa -= RAM_BASE;
-  else return;
-  coverage_touch(v, pa >> 3, thread, b->point, b->touch != TOUCH_READ);
+  uint32_t place = touched_place(c, b, op);
+  if (place != NOBODY) coverage_touch(v, place, thread, b->point, b->touch != TOUCH_READ);
 }
 
 // Whether the plan wants the thread to give way here, and how much time shall pass.
-static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, uint64_t *delay) {
+static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, uint32_t place, uint64_t *delay) {
   uint64_t total = ++s->totals[point], contested = s->contested[point] += s->runnable > 1;
   if (s->passed) return true;
   if (s->armed[point]) {
@@ -353,7 +370,7 @@ static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, 
       return true;
     }
     // The thread still has to execute this instruction. It is stopped at the next point.
-    if (s->held != NOBODY && s->held != self && s->until == point) s->passed = true;
+    if (s->held != NOBODY && s->held != self && s->until == point && s->held_at == place) s->passed = true;
     for (uint32_t i = 0; i < s->plan.alarms; i++) {
       if (s->plan.alarm[i].point != point) continue;
       if (s->plan.alarm[i].delay ? s->plan.alarm[i].hit != total : s->plan.alarm[i].hit != contested || s->runnable < 2) continue;
@@ -361,12 +378,15 @@ static bool is_stop(schedule_t *s, uint32_t self, uint32_t point, uint32_t hit, 
       s->favoured = s->plan.alarm[i].next;
       if (s->plan.alarm[i].until != NO_POINT && s->held == NOBODY) {
         s->held = self;
+        s->held_at = place;
         s->until = s->plan.alarm[i].until;
       }
       return true;
     }
   }
-  return s->plan.rule == RULE_WALK && rule_applies(s) && next_random(&s->random) % s->plan.walk == 0;
+  if (s->plan.rule != RULE_WALK || !rule_applies(s) || next_random(&s->random) % s->plan.walk) return false;
+  *delay = s->plan.pause;
+  return true;
 }
 
 bool machine_point(cpu_t *c, const behind_t *b, const op_t *op, uint64_t pc) {
@@ -381,7 +401,7 @@ bool machine_point(cpu_t *c, const behind_t *b, const op_t *op, uint64_t pc) {
   } else {
     uint32_t hit = ++s->hits[(size_t)self * s->point_count + b->point];
     uint64_t delay = 0;
-    if (is_stop(s, self, b->point, hit, &delay)) {
+    if (is_stop(s, self, b->point, hit, s->armed[b->point] ? touched_place(c, b, op) : NOBODY, &delay)) {
       t->resume_at = pc;
       s->interrupted = true;
       s->point = b->point;

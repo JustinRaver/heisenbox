@@ -7,7 +7,7 @@
 #define MOST_JOBS 1024
 #define MOST_LOGGED 4096
 #define MOST_NEWS 1024
-#define PROFILE_ROUNDS 4
+#define FIRST_ONES 4       // schedules that are always kept and profiled, the default order among them
 #define TRACE_COST 8       // a traced instruction takes about as long as so many plain ones
 #define WORK 4000000000ull // instructions in one generation, if it does not reach MOST_JOBS
 
@@ -64,6 +64,17 @@ static void hits_raise(hits_t *h, const uint16_t *total, const uint16_t *contest
   }
 }
 
+// To be called when there are new ones.
+static void count_singles(search_t *s) {
+  s->singles = s->highest = 0;
+  for (uint32_t i = 0; i < s->in_order.points; i++) {
+    s->singles += (uint64_t)s->in_order.contested[i] * s->kinds + (s->pauses ? s->in_order.total[i] : 0);
+    if (s->in_order.total[i] > s->highest) s->highest = s->in_order.total[i];
+  }
+  s->level = s->cursor = 0;
+  s->open_done = false;
+}
+
 // The set of points has grown. One plain run in the default order installs the new ones and
 // counts how often each is met there.
 static void use_points(search_t *s) {
@@ -75,19 +86,15 @@ static void use_points(search_t *s) {
   box_run(b, &(plan_t){0});
   hits_resize(&s->in_order, count);
   hits_resize(&s->most, count);
-  s->tried = realloc(s->tried, count * sizeof *s->tried + 1);
   s->open = realloc(s->open, count * sizeof *s->open + 1);
-  if (!s->tried || !s->open) abort();
-  for (uint32_t i = before; i < count; i++) s->tried[i] = 0, s->open[i] = false;
-  s->singles = 0;
+  if (!s->open) abort();
+  for (uint32_t i = before; i < count; i++) s->open[i] = false;
   for (uint32_t i = 0; i < count; i++) {
     s->in_order.total[i] = clip(schedule->totals[i]);
     s->in_order.contested[i] = clip(schedule->contested[i]);
-    s->singles += (uint64_t)s->in_order.contested[i] * s->kinds;
   }
   hits_raise(&s->most, s->in_order.total, s->in_order.contested);
-  s->level = s->cursor = 0;
-  s->open_done = false;
+  count_singles(s);
 }
 
 static void add_kind(search_t *s, uint32_t thread, uint32_t kind) {
@@ -97,8 +104,20 @@ static void add_kind(search_t *s, uint32_t thread, uint32_t kind) {
   while (i < s->kinds && s->kind[i] != kind) i++;
   if (i < s->kinds || i == MOST_KINDS) return;
   s->kind[s->kinds++] = kind;
-  if (s->tried) memset(s->tried, 0, s->in_order.points * sizeof *s->tried);  // each switch has one more variant now
-  s->singles_tried = 0;
+  count_singles(s);
+}
+
+// When a timer expires while a thread is stopped, another one may go on.
+static void learn_timers(search_t *s, const uint64_t *timers) {
+  uint32_t before = s->pauses;
+  for (int i = 0; i < TIMERS; i++)
+    if (timers[i] > s->timers[i]) s->timers[i] = timers[i];
+  s->pauses = 0;
+  for (int i = TIMERS - 1; i >= 0 && s->pauses < MOST_PAUSES; i--) {
+    uint64_t pause = s->timers[i] + s->timers[i] / 8 + 10000;
+    if (s->timers[i] && pause <= s->longest_pause) s->pause[s->pauses++] = pause;
+  }
+  if (s->pauses != before) count_singles(s);
 }
 
 static bool profile_job(box_t *b, void *context, uint64_t job) {
@@ -140,35 +159,45 @@ static void profile(search_t *s, const plan_t *plans, uint32_t count) {
 // ---- single switches ----
 
 plan_t single_plan(single_t single) {
-  return (plan_t){.alarms = 1, .alarm[0] = {.point = single.point, .hit = single.hit, .until = NO_POINT, .next = single.next}};
+  return (plan_t){.alarms = 1, .alarm[0] = {.point = single.point, .hit = single.hit, .until = NO_POINT, .next = single.next, .delay = single.pause}};
+}
+
+// The variants of a switch are the kinds of threads and a pause. Returns false if there is no
+// such switch in the default order.
+static uint32_t variants(const search_t *s) { return s->kinds + (s->pauses > 0); }
+
+static bool make_single(const search_t *s, uint32_t point, uint32_t hit, uint32_t variant, single_t *single) {
+  bool paused = variant >= s->kinds;
+  if ((paused ? s->in_order.total : s->in_order.contested)[point] < hit) return false;
+  *single = (single_t){.point = point, .hit = hit};
+  if (paused) single->pause = s->pause[0];
+  else single->next = s->kind[variant];
+  return true;
 }
 
 uint64_t list_singles(const search_t *s, single_t *list, uint64_t most) {
   uint64_t count = 0;
-  uint32_t highest = 0;
-  for (uint32_t i = 0; i < s->in_order.points; i++)
-    if (s->in_order.contested[i] > highest) highest = s->in_order.contested[i];
   for (int open = 1; open >= 0; open--)
-    for (uint32_t hit = 1; hit <= highest; hit++)
-      for (uint32_t k = 0; k < s->kinds; k++)
+    for (uint32_t hit = 1; hit <= s->highest; hit++)
+      for (uint32_t v = 0; v < variants(s); v++)
         for (uint32_t i = 0; i < s->in_order.points && count < most; i++)
-          if (s->open[i] == open && s->in_order.contested[i] >= hit) list[count++] = (single_t){i, hit, s->kind[k]};
+          if (s->open[i] == open && make_single(s, i, hit, v, &list[count])) count++;
   return count;
 }
 
+static uint64_t single_key(single_t single) {
+  return mix(mix(single.point, single.hit), single.pause ? 64 - (uint64_t)__builtin_clzll(single.pause) : (uint64_t)single.next << 32);
+}
+
 static bool next_single(search_t *s, single_t *single) {
-  while (s->singles_tried < s->singles) {
-    uint32_t hit = s->level / s->kinds + 1, next = s->kind[s->level % s->kinds];
+  while (s->tried.used < s->singles) {
     for (; s->cursor < s->in_order.points; s->cursor++) {
       uint32_t i = s->cursor;
-      if (s->open[i] == s->open_done || s->in_order.contested[i] < hit || s->tried[i] > s->level) continue;
-      *single = (single_t){i, hit, next};
-      s->tried[i] = s->level + 1;
-      s->singles_tried++;
-      return true;
+      if (s->open[i] == s->open_done || !make_single(s, i, s->level / variants(s) + 1, s->level % variants(s), single)) continue;
+      if (!(*map_put(&s->tried, single_key(*single)))++) return true;
     }
     s->cursor = 0;
-    if (s->level++ < UINT16_MAX * s->kinds) continue;
+    if (++s->level < s->highest * variants(s)) continue;
     if (s->open_done) return false;
     s->open_done = true;
     s->level = 0;
@@ -179,7 +208,7 @@ static bool next_single(search_t *s, single_t *single) {
 // ---- making schedules ----
 
 typedef struct {
-  enum { TRY_SINGLE, TRY_RANDOM, TRY_VARIATION } kind;
+  enum { TRY_FIRST, TRY_SINGLE, TRY_RANDOM, TRY_VARIATION } kind;
   uint64_t number;
   single_t single;
   uint32_t kept;
@@ -210,9 +239,17 @@ static uint64_t draw_hit(uint64_t hits, uint64_t *state) {
   return 1 + draw(state, hits + 1);                  // it may be met once more in a changed run
 }
 
+static uint64_t random_pause(const search_t *s, uint64_t *state) {
+  enum { SHORTEST = 10000 };
+  uint64_t steps = 1;
+  if (s->pauses && draw(state, 2)) return s->pause[draw(state, s->pauses)];
+  while (steps < 40 && (uint64_t)SHORTEST << steps <= s->longest_pause) steps++;
+  return s->longest_pause < SHORTEST ? 0 : (uint64_t)SHORTEST << draw(state, steps);
+}
+
 // Forces switches at a few points. The first one may be aimed: the thread waits before an
 // instruction until another thread has passed one that touches the same memory (compare "Race
-// Directed Random Testing of Concurrent Programs", Sen, 2008). A few also stop the clock.
+// Directed Random Testing of Concurrent Programs", Sen, 2008). At some of them time passes.
 static void add_alarms(const search_t *s, const hits_t *hits, uint64_t choices, uint32_t aim, plan_t *plan, uint64_t *state) {
   plan->alarms = 1;
   while (plan->alarms < MAX_ALARMS && draw(state, 2)) plan->alarms++;
@@ -231,26 +268,42 @@ static void add_alarms(const search_t *s, const hits_t *hits, uint64_t choices, 
       plan->alarm[i].hit = 1 + draw(state, choices);
       continue;
     }
-    bool delayed = draw(state, 16) == 0;
-    const uint16_t *times = delayed ? hits->total : hits->contested;
+    uint64_t pause = draw(state, s->pauses ? 4 : 16) ? 0 : random_pause(s, state);
+    const uint16_t *times = pause ? hits->total : hits->contested;
     uint32_t point = draw_point(s, times, hits->points, state);
     plan->alarm[i].point = point;
     plan->alarm[i].hit = draw_hit(times[point], state);
-    plan->alarm[i].delay = delayed ? 10000ull << draw(state, 21) : 0;  // 10 us to 10 s
+    plan->alarm[i].delay = pause;
+  }
+}
+
+static void add_uniform_alarms(const hits_t *hits, plan_t *plan, uint64_t *state) {
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < hits->points; i++) sum += hits->contested[i];
+  while (sum && plan->alarms < 2) {
+    uint64_t at = draw(state, sum);
+    uint32_t point = 0;
+    while (at >= hits->contested[point]) at -= hits->contested[point++];
+    plan->alarm[plan->alarms].point = point;
+    plan->alarm[plan->alarms].hit = at + 1;
+    plan->alarm[plan->alarms++].until = NO_POINT;
   }
 }
 
 // Every thread gets a priority and the highest one runs, except where an alarm puts it behind
 // all others ("A Randomized Scheduler with Probabilistic Guarantees of Finding Bugs",
-// Burckhardt et al., 2010). One of eight switches at random instead.
+// Burckhardt et al., 2010). Some switch at random instead, most of them at the beginning,
+// because many faults need no more than that.
 static void random_plan(const search_t *s, const hits_t *hits, uint64_t choices, uint32_t aim, plan_t *plan, uint64_t *state) {
-  if (draw(state, 8) == 0) {
+  if (s->strategy == SEARCH_RANDOM || (s->strategy == SEARCH_GUIDED && draw(state, s->done < 64 ? 2 : 8) == 0)) {
     plan->rule = RULE_WALK;
     plan->walk = 1u << (1 + draw(state, 9));
-  } else {
-    plan->rule = RULE_PRIORITY;
-    add_alarms(s, hits, choices, aim, plan, state);
+    if (s->strategy == SEARCH_GUIDED && s->pauses && draw(state, 2)) plan->pause = s->pause[draw(state, s->pauses)];
+    return;
   }
+  plan->rule = RULE_PRIORITY;
+  if (s->strategy == SEARCH_GUIDED) add_alarms(s, hits, choices, aim, plan, state);
+  else add_uniform_alarms(hits, plan, state);
 }
 
 static void vary_plan(const search_t *s, const kept_t *kept, uint32_t aim, plan_t *plan, uint64_t *state) {
@@ -279,7 +332,7 @@ static plan_t make_plan(const search_t *s, const trial_t *t) {
   uint64_t state = mix(s->seed, t->number);
   if (t->kind == TRY_SINGLE) return single_plan(t->single);
   plan_t plan = {.seed = mix(state, 1) | 1};
-  if (!s->b->points.count) plan.rule = RULE_PRIORITY;
+  if (t->kind == TRY_FIRST || !s->b->points.count) plan.rule = RULE_PRIORITY;
   else if (t->kind == TRY_RANDOM) random_plan(s, &s->most, s->choices, t->aim, &plan, &state);
   else vary_plan(s, &s->kept[t->kept], t->aim, &plan, &state);
   return plan;
@@ -295,7 +348,7 @@ typedef struct {
     uint16_t pair;
     uint8_t count;
   } news[MOST_NEWS];
-  uint64_t code[MOST_NEW_CODE];
+  uint64_t code[MOST_NEW_CODE], timers[TIMERS];
   departure_t log[MOST_LOGGED];
 } report_t;
 
@@ -306,7 +359,7 @@ typedef struct {
   uint16_t *total, *contested;  // by job and point
 } generation_t;
 
-static void write_report(search_t *s, report_t *r, uint16_t *total, uint16_t *contested) {
+static void write_report(search_t *s, report_t *r, bool in_full, uint16_t *total, uint16_t *contested) {
   const schedule_t *schedule = &s->b->m->schedule;
   const coverage_t *v = &s->coverage;
   for (uint32_t i = 0; i < COVER_SIZE && r->news_count < MOST_NEWS; i++) {
@@ -316,9 +369,10 @@ static void write_report(search_t *s, report_t *r, uint16_t *total, uint16_t *co
     r->news[r->news_count++].count = count;
   }
   for (uint32_t i = 0; i < v->code_count; i++) r->code[r->code_count++] = code_key(v->code[i].page, v->code[i].slot);
+  memcpy(r->timers, schedule->timers, sizeof r->timers);
   r->is_new = r->news_count || r->code_count;
   r->too_long = schedule->log_count > MOST_LOGGED;
-  if (!r->is_new || r->too_long) return;
+  if (r->too_long || !(r->is_new || in_full)) return;
   r->log_count = schedule->log_count;
   if (r->log_count) memcpy(r->log, schedule->log, r->log_count * sizeof *r->log);
   for (uint32_t i = 0; i < s->b->points.count; i++) {
@@ -335,7 +389,7 @@ static bool try_schedule(box_t *b, void *context, uint64_t job) {
   coverage_begin(&s->coverage);
   b->m->schedule.record = true;
   r->outcome = box_run(b, &plan);
-  write_report(s, r, &g->total[job * b->points.count], &g->contested[job * b->points.count]);
+  write_report(s, r, g->trials[job].kind == TRY_FIRST, &g->total[job * b->points.count], &g->contested[job * b->points.count]);
   coverage_end(&s->coverage, &b->m->cpu);
   return outcome_fails(&r->outcome);
 }
@@ -355,7 +409,7 @@ static bool learn(search_t *s, const report_t *r, bool *new_code) {
   return anything || *new_code;
 }
 
-static void keep(search_t *s, const report_t *r, const uint16_t *total, const uint16_t *contested, bool new_code) {
+static kept_t *keep(search_t *s, const outcome_t *o, const departure_t *list, uint32_t count, const uint16_t *total, const uint16_t *contested) {
   uint32_t points = s->b->points.count;
   if (s->kept_count == s->kept_cap) {
     s->kept_cap = s->kept_cap ? s->kept_cap * 2 : 256;
@@ -363,14 +417,14 @@ static void keep(search_t *s, const report_t *r, const uint16_t *total, const ui
     if (!s->kept) abort();
   }
   kept_t *k = &s->kept[s->kept_count++];
-  *k = (kept_t){.choices = r->outcome.choices, .instructions = r->outcome.instructions - s->b->skipped, .new_code = new_code};
-  k->list = (departures_t){malloc(r->log_count * sizeof(departure_t) + 1), r->log_count};
+  *k = (kept_t){.choices = o->choices, .instructions = o->instructions - s->b->skipped};
+  k->list = (departures_t){malloc(count * sizeof *list + 1), count};
   if (!k->list.list) abort();
-  memcpy(k->list.list, r->log, r->log_count * sizeof(departure_t));
+  if (count) memcpy(k->list.list, list, count * sizeof *list);
   hits_resize(&k->hits, points);
-  memcpy(k->hits.total, total, points * sizeof *total);
-  memcpy(k->hits.contested, contested, points * sizeof *contested);
+  if (points) memcpy(k->hits.total, total, points * sizeof *total), memcpy(k->hits.contested, contested, points * sizeof *contested);
   hits_raise(&s->most, total, contested);
+  return k;
 }
 
 static void count_run(search_t *s, const outcome_t *o) {
@@ -387,7 +441,7 @@ static void profile_kept(search_t *s) {
     for (uint32_t i = s->profiled; i < s->kept_count && count < 64; i++) {
       kept_t *k = &s->kept[i];
       if (k->profiled || (pass == 0 && !k->new_code)) continue;
-      if (s->profile_cost > s->instructions / 2) break;
+      if (i >= FIRST_ONES && s->profile_cost > s->instructions / 2) break;
       s->profile_cost += 2 * TRACE_COST * k->instructions;
       k->profiled = true;
       plans[count++] = (plan_t){.list = k->list.list, .count = k->list.count};
@@ -429,15 +483,21 @@ static uint64_t fill_generation(search_t *s, generation_t *g, uint64_t most) {
   if (size > s->done + 63) size = s->done + 63;
   if (size < 64) size = 64;
   if (size > MOST_JOBS) size = MOST_JOBS;
+  if (s->done < FIRST_ONES) size = FIRST_ONES - s->done;
   if (size > most) size = most;
   list_unseen(s);
   for (uint64_t i = 0; i < size; i++) {
     trial_t *t = &g->trials[i];
     uint64_t number = s->done + i, state = mix(~s->seed, number);
     *t = (trial_t){.kind = TRY_RANDOM, .number = number, .aim = NOBODY};
-    if (number % 4 == 1 && next_single(s, &t->single)) t->kind = TRY_SINGLE;
-    else if (number % 4 != 3 && s->kept_count) t->kind = TRY_VARIATION, t->kept = pick_kept(s, &state);
-    if (t->kind != TRY_SINGLE) t->aim = pick_aim(s, t->kind == TRY_VARIATION ? &s->kept[t->kept].hits : &s->most, &state);
+    if (number < FIRST_ONES) t->kind = TRY_FIRST;
+    if (number < FIRST_ONES || s->strategy != SEARCH_GUIDED) continue;
+    if (number % 4 == 1 && next_single(s, &t->single)) {
+      t->kind = TRY_SINGLE;
+      continue;
+    }
+    if (number % 4 != 3) t->kind = TRY_VARIATION, t->kept = pick_kept(s, &state);
+    t->aim = pick_aim(s, t->kind == TRY_VARIATION ? &s->kept[t->kept].hits : &s->most, &state);
   }
   return size;
 }
@@ -458,9 +518,12 @@ static bool run_generation(search_t *s, uint64_t most, failure_t *failure) {
   }
   for (uint64_t i = 0; i < count && i <= found; i++) {
     const report_t *r = &g.reports[i];
-    bool new_code;
+    bool new_code, is_first = g.trials[i].kind == TRY_FIRST;
     count_run(s, &r->outcome);
-    if (r->is_new && learn(s, r, &new_code) && !r->too_long) keep(s, r, &g.total[i * points], &g.contested[i * points], new_code);
+    if (s->strategy == SEARCH_GUIDED) learn_timers(s, r->timers);
+    if (!is_first && (s->strategy != SEARCH_GUIDED || !r->is_new)) continue;
+    if ((!learn(s, r, &new_code) && !is_first) || r->too_long) continue;
+    keep(s, &r->outcome, r->log, r->log_count, &g.total[i * points], &g.contested[i * points])->new_code = new_code;
   }
   s->done += found < count ? found + 1 : count;
   munmap(g.reports, count * sizeof *g.reports);
@@ -471,8 +534,8 @@ static bool run_generation(search_t *s, uint64_t most, failure_t *failure) {
 
 // ---- the search ----
 
-void search_init(search_t *s, box_t *b, uint64_t seed) {
-  *s = (search_t){.b = b, .seed = seed, .seen = calloc(COVER_SIZE, 1)};
+void search_init(search_t *s, box_t *b, enum strategy strategy, uint64_t longest_pause, uint64_t seed) {
+  *s = (search_t){.b = b, .strategy = strategy, .longest_pause = longest_pause, .seed = seed, .seen = calloc(COVER_SIZE, 1)};
   if (!s->seen) abort();
   box_skip_start(b);
   coverage_init(&s->coverage, &s->code);
@@ -493,14 +556,14 @@ static bool begin(search_t *s, failure_t *failure) {
   count_run(s, &outcome);
   s->done = 1;
   s->choices = outcome.choices;
+  learn_timers(s, s->b->m->schedule.timers);
   if (outcome_fails(&outcome)) {
     *failure = (failure_t){.outcome = outcome};
     return true;
   }
-  plan_t plans[PROFILE_ROUNDS] = {0};
-  for (uint32_t i = 1; i < PROFILE_ROUNDS; i++) plans[i] = (plan_t){.rule = RULE_PRIORITY, .seed = mix(s->seed, i) | 1};
   s->b->m->schedule.coverage = &s->coverage;
-  profile(s, plans, PROFILE_ROUNDS);
+  profile(s, &(plan_t){0}, 1);
+  keep(s, &outcome, NULL, 0, s->in_order.total, s->in_order.contested)->profiled = true;
   return false;
 }
 

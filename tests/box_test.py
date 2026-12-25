@@ -112,6 +112,17 @@ def sleep_is_no_synchronization(box):
 
 
 @test
+def late_answer(box):
+    found = box.search('timeout')
+    failure = found['failure']
+    equal((failure['output'], found['switches']), ('-1 4\n', 1))
+    assert [s for s in failure['steps'] if s['step'] == 'stop' and s['delay_ns'] >= 200e6], 'no delay in the story'
+    calls = [(s['thread'], s['call']) for s in failure['steps'] if s['step'] == 'system-call']
+    equal([call for thread, call in calls if thread == 1], ['read(3) = -1 EAGAIN', 'write(3) = 4', 'read(3) = 4'])
+    equal((calls[-2][0], calls[-1]), (2, (1, 'read(3) = 4')))
+
+
+@test
 def two_processes(box):
     failure = box.search('processes')['failure']
     equal((failure['outcome'], failure['output']), ('exit code 1', 'done 2 times\n'))
@@ -138,7 +149,7 @@ def same_result_for_any_number_of_workers(box):
 
 @test
 def replay_repeats_the_failure(box):
-    for program in ('counter', 'deadlock', 'cache', 'wakeup', 'sleep', 'processes'):
+    for program in ('counter', 'deadlock', 'cache', 'wakeup', 'sleep', 'timeout', 'processes'):
         found = box.search(program)
         first, second = box.replay(program), box.replay(program)
         equal(first['failure'], found['failure'])
@@ -165,6 +176,17 @@ def what_the_program_gets(box):
     (box.folder / 'tiny_shell').rename(box.folder / 'root' / 'bin' / 'sh')
     result = box.call('run', '--setup', 'prepare something', '--root', 'root', './show', '/made')
     equal((result.returncode, result.stdout.splitlines()[0]), (0, '/made: prepare something'))
+
+
+@test
+def processes_of_the_setup(box):
+    (box.folder / 'root' / 'bin').mkdir(parents=True)
+    (box.folder / 'tiny_shell').rename(box.folder / 'root' / 'bin' / 'sh')
+    result = box.call('test', '--json', '--setup', 'start a server', '--root', 'root', './counter')
+    equal(result.returncode, 1)
+    failure = json.loads(result.stdout)['failure']
+    equal([(t['thread'], t['name'], t['alive'], t['ends_the_program']) for t in failure['threads']],
+          [(1, 'main', False, True), (2, 'spend', False, False), (3, 'spend', False, False), (4, 'sh', True, False)])
 
 
 @test

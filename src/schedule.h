@@ -63,6 +63,7 @@ typedef struct {
   uint32_t parent, children;
   int32_t pid, process;
   bool system;            // the agent: always runs first, never part of a schedule
+  bool gone;              // it had ended before the test began
   uint32_t ended;         // 0 while it lives, then its place in the order of endings
   int64_t end_code;       // as the kernel sees it: the exit code times 256, or a signal
   uint64_t end_pc;        // where its user code stood at that time
@@ -73,7 +74,7 @@ typedef struct {
 } thread_t;
 
 // What a run is to follow: a list of departures, and a rule where the list says nothing. An
-// empty plan is the default order. See explore.c for how plans are made.
+// empty plan is the default order. See search.c for how plans are made.
 #define MAX_ALARMS 8
 #define NEVER UINT64_MAX
 enum rule {
@@ -88,22 +89,27 @@ typedef struct {
   enum rule rule;
   uint64_t seed;
   uint32_t walk;
+  uint64_t pause;         // with RULE_WALK: how much time passes at each switch
   uint32_t alarms;
   struct {
     uint32_t point;       // or NO_POINT: at the choice with the number `hit`, another thread is taken
     uint64_t hit;         // counted over all threads, among the contested ones unless there is a delay
     uint64_t delay;
-    uint32_t until;       // the thread waits until another one has passed this point; or NO_POINT
+    uint32_t until;       // the thread waits until another one passes this point and touches the same memory; or NO_POINT
     uint32_t next;        // who runs then: a thread by its name or its kind, or 0
   } alarm[MAX_ALARMS];
 } plan_t;
+
+// The timers and timeouts that the program has started: the longest of each power of two, in
+// nanoseconds.
+#define TIMERS 64
 
 // What a snapshot has to keep.
 typedef struct {
   thread_t *threads;
   uint32_t thread_count, last;
   bool started, yielded, woke;
-  uint64_t begun_at;
+  uint64_t begun_at, timers[TIMERS];
 } schedule_saved_t;
 
 typedef struct {
@@ -113,7 +119,9 @@ typedef struct {
   uint32_t last;          // who had the processor last
   uint32_t runnable;      // how many could run then, itself included
   uint64_t last_choice;   // and when that was, on the machine's clock
+  uint64_t timers[TIMERS];
   bool started;
+  uint32_t older;         // threads that existed when the test began. The next one is its first.
   uint64_t begun_at;      // the instruction count at the first choice. From then on points count.
 
   const points_t *points;
@@ -130,6 +138,7 @@ typedef struct {
   uint64_t random;
   int64_t lowest, highest;
   uint32_t held, until;   // who waits for another thread to pass which point
+  uint32_t held_at;       // the memory that it is about to touch
   uint32_t favoured;      // the thread that is to run now, by name or kind, or 0
   bool passed;            // it has happened just now
   map_t list_index;

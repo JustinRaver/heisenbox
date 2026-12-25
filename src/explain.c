@@ -179,14 +179,20 @@ static step_t *tell_access(telling_t *t, const entry_t *e) {
   return s;
 }
 
+// A call that waited has got its result from something that happened meanwhile, so it is told
+// when it returns.
+static uint64_t moment_of(const system_t *c) { return c->waited && c->returned ? c->returned_at : c->order; }
+
 static void tell_system(telling_t *t, const system_t *c) {
   syscall_t info = syscall_info(c->number);
-  step_t *s = tell(t, c->order, (step_t){.kind = STEP_SYSCALL, .thread = c->thread});
+  step_t *s = tell(t, moment_of(c), (step_t){.kind = STEP_SYSCALL, .thread = c->thread});
   if (!s) return;
   char argument[100] = "", result[40] = "";
   if (info.path >= 0) snprintf(argument, sizeof argument, "\"%s\"", c->path);
   else if (info.fd >= 0) snprintf(argument, sizeof argument, "%d", (int)c->arg[info.fd]);
-  if (c->returned) snprintf(result, sizeof result, " = %lld", (long long)c->result);
+  const char *error = error_name(c->result);
+  if (c->returned && error) snprintf(result, sizeof result, " = -1 %s", error);
+  else if (c->returned) snprintf(result, sizeof result, " = %lld", (long long)c->result);
   if (info.name) snprintf(s->call, sizeof s->call, "%s(%s)%s", info.name, argument, result);
   else snprintf(s->call, sizeof s->call, "system call %llu%s", (unsigned long long)c->number, result);
   s->stack = name_stack(t->n, c->thread, c->pc, c->back, c->depth);
@@ -209,7 +215,8 @@ static void tell_systems(telling_t *t, uint32_t thread, uint64_t from, uint64_t 
   for (int same = 1; same >= same_path_only && !shown; same--) {
     for (uint64_t i = first_system(w); i < w->system_count && shown < 5; i++) {
       const system_t *c = system_at(w, i);
-      if (c->order < from || c->order > to || c->thread == thread || syscall_info(c->number).boring) continue;
+      bool begins = c->order >= from && c->order <= to, ends = moment_of(c) >= from && moment_of(c) <= to;
+      if (!(begins || ends) || c->thread == thread || syscall_info(c->number).boring) continue;
       if (same && (!*path || strcmp(c->path, path))) continue;
       tell_system(t, c);
       shown++;
@@ -339,11 +346,10 @@ static bool name_actor(actor_t *a, const names_t *n, uint32_t thread, const trac
 // The end of one thread, by a signal or by exit(), ends all threads of its process. The first
 // one to go is the one that caused it.
 static uint32_t find_culprit(const names_t *n, int64_t exit_code) {
-  uint32_t culprit = NOBODY, first = 0;
-  while (first < n->thread_count && (n->threads[first].system || !n->threads[first].ended)) first++;
-  for (uint32_t i = first; i < n->thread_count; i++) {
+  uint32_t culprit = NOBODY;
+  for (uint32_t i = n->older; i < n->thread_count; i++) {
     const thread_t *t = &n->threads[i];
-    if (t->process != n->threads[first].process || !t->ended || t->end_code != exit_code) continue;
+    if (t->process != n->threads[n->older].process || !t->ended || t->end_code != exit_code) continue;
     if (culprit == NOBODY || t->ended < n->threads[culprit].ended) culprit = i;
   }
   return culprit;
@@ -355,27 +361,29 @@ static uint32_t index_of(const names_t *n, uint32_t name) {
   return NOBODY;
 }
 
-static void introduce(story_t *story, const names_t *n, const watch_t *w, const names_t *passing_names, const watch_t *passing) {
+static void introduce(story_t *story, machine_t *m, const names_t *n, const watch_t *w, const names_t *passing_names, const watch_t *passing) {
   story->actors = calloc(n->thread_count + 1, sizeof *story->actors);
   if (!story->actors) abort();
   story->actor_count = n->thread_count;
-  uint32_t number = 0;
+  uint32_t older = n->thread_count - n->older;  // those get their numbers after the threads of the test
   for (uint32_t i = 0; i < n->thread_count; i++) {
     const thread_t *t = &n->threads[i];
     actor_t *a = &story->actors[i];
-    *a = (actor_t){.pid = t->pid, .process = t->process, .alive = !t->ended, .number = t->system ? 0 : ++number};
-    if (t->system) continue;
+    *a = (actor_t){.pid = t->pid, .process = t->process, .alive = !t->ended};
+    if (t->system || t->gone) continue;
+    a->number = i < n->older ? ++older : i - n->older + 1;
     uint64_t back[MAX_FRAMES], pc = t->ended ? t->end_pc : w->threads[i].pc;
     a->in_system = w->threads[i].in_system;
     a->signal = t->ended ? (int)(t->end_code & 0x7f) : 0;
     uint8_t depth = watch_calls(&w->threads[i], back, MAX_FRAMES);
     a->stack = name_stack(n, i, pc, back, depth);
-    if (number == 1) {
+    if (i == n->older) {
       snprintf(a->name, sizeof a->name, "main");
     } else if (!name_actor(a, n, i, &w->threads[i])) {
       uint32_t there = index_of(passing_names, t->name);
       if (there == NOBODY || !name_actor(a, passing_names, there, &passing->threads[there]))
         snprintf(a->name, sizeof a->name, "%s", w->threads[i].comm);
+      if (!a->name[0]) cpu_read_physical(&m->cpu, t->comm, a->name, 16);  // it never ran
     }
   }
 }
@@ -419,7 +427,7 @@ story_t *explain(box_t *b, const departures_t *departures) {
   files_read(&files, b);
 
   story->culprit = story->outcome.reason == STOP_EXIT ? find_culprit(&n, story->outcome.exit_code) : NOBODY;
-  introduce(story, &n, &w, &passing_names, &passing);
+  introduce(story, b->m, &n, &w, &passing_names, &passing);
   telling_t telling = {.w = &w, .n = &n, .story = story};
   bool differs = story->culprit != NOBODY && !outcome_fails(&normal) && tell_difference(&telling, &passing, &passing_names, story->culprit);
   tell_departures(&telling, departures, differs);

@@ -1,5 +1,6 @@
 // A schedule must run in exactly the same way every time, no matter what the machine has done
-// before: with everything still decoded from other runs, and with nothing decoded at all.
+// before: with everything still decoded from other runs, and with nothing decoded at all. And
+// the list of departures that a run has written down must lead to the same state again.
 //
 //   build/repeat_test build/guest.img tests/programs/programs.tar
 #include <stdio.h>
@@ -28,16 +29,25 @@ static machine_t *start(const text_t *guest, const text_t *programs, const char 
 
 static plan_t random_plan(uint64_t number) {
   if (number % 4 == 0) return (plan_t){.rule = RULE_PRIORITY, .seed = number + 1};
-  return (plan_t){.rule = RULE_WALK, .seed = number + 1, .walk = 1u << number % 8};
+  return (plan_t){.rule = RULE_WALK, .seed = number + 1, .walk = 1u << number % 8, .pause = number % 3 ? 0 : 1000 << number % 20};
+}
+
+static bool same_from_list(box_t *b, const plan_t *plan) {
+  outcome_t first, second;
+  departures_t list = box_record(b, plan, &first);
+  uint64_t state = machine_hash(b->m);
+  second = box_run(b, &(plan_t){.list = list.list, .count = list.count});
+  free(list.list);
+  return state == machine_hash(b->m) && first.path == second.path;
 }
 
 static int check(const text_t *guest, const text_t *programs, const char *name, uint64_t runs) {
   box_t b;
   search_t s;
   failure_t failure;
-  int different = 0;
+  int different = 0, list_different = 0;
   box_init(&b, start(guest, programs, name), 1);
-  search_init(&s, &b, SEARCH_GUIDED, 1);
+  search_init(&s, &b, SEARCH_GUIDED, 1000000000, 1);
   for (int i = 0; i < 4; i++)
     if (search_step(&s, UINT64_MAX, &failure)) break;
   for (uint64_t i = 0; i < runs; i++) {
@@ -48,19 +58,21 @@ static int check(const text_t *guest, const text_t *programs, const char *name, 
     cpu_flush_code(&b.m->cpu);
     outcome_t cold = box_run(&b, &plan);
     different += state != machine_hash(b.m) || random != b.m->schedule.random || warm.path != cold.path;
+    list_different += !same_from_list(&b, &plan);
   }
-  printf("%s: %u points, %llu schedules, %d of them ran differently the second time\n", name, b.points.count, (unsigned long long)runs, different);
-  return different;
+  printf("%s: %u points, %llu schedules, %d of them ran differently the second time, %d when written down as a list\n", name, b.points.count,
+         (unsigned long long)runs, different, list_different);
+  return different + list_different;
 }
 
 int main(int argc, char **argv) {
-  static const char *const names[] = {"queue", "cache", "processes", "sleep", "crossing"};
+  static const char *const names[] = {"queue", "cache", "processes", "sleep", "timeout", "crossing"};
   text_t guest = {0}, programs = {0};
   int different = 0;
   if (argc < 3 || !read_whole_file(argv[1], &guest) || !read_whole_file(argv[2], &programs)) {
     printf("usage: %s guest.img programs.tar\n", argv[0]);
     return 2;
   }
-  for (size_t i = 0; i < sizeof names / sizeof *names; i++) different += check(&guest, &programs, names[i], 16);
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) different += check(&guest, &programs, names[i], 24);
   return different != 0;
 }

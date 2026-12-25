@@ -230,6 +230,12 @@ static void print_stack(const trace_t *t, uint32_t from, FILE *out, const char *
   }
 }
 
+static uint32_t actor_number(const story_t *s, uint32_t number) {
+  for (uint32_t i = 0; i < s->actor_count; i++)
+    if (s->actors[i].number == number) return i;
+  return NOBODY;
+}
+
 static void print_end(const story_t *s, FILE *out, bool color) {
   char name[160], how[80];
   if (s->culprit != NOBODY) {
@@ -246,8 +252,9 @@ static void print_end(const story_t *s, FILE *out, bool color) {
                         : everyone_waits(&s->outcome)   ? "Every thread waits:"
                                                         : "When its time was over:";
     fprintf(out, "  %s%s%s\n", red(color), state, plain(color));
-    for (uint32_t i = 0; i < s->actor_count; i++) {
-      if (!s->actors[i].number || !s->actors[i].alive) continue;
+    for (uint32_t number = 1; number <= s->actor_count; number++) {
+      uint32_t i = actor_number(s, number);
+      if (i == NOBODY || !s->actors[i].alive) continue;
       const trace_t *stack = &s->actors[i].stack;
       const char *called = library_function(stack);
       fprintf(out, "  %s %s %s\n", actor_text(s, i, name, sizeof name), s->actors[i].in_system ? "waits in" : "runs in",
@@ -317,17 +324,16 @@ void story_print_json(const story_t *s, FILE *out) {
   json_string(out, outcome_text(&s->outcome, text, sizeof text));
   fprintf(out, ",\"signal\":%d,\"exit_code\":%d,\"hangs\":%s,\"threads\":[", s->outcome.reason == STOP_EXIT ? (int)(s->outcome.exit_code & 0x7f) : 0,
           s->outcome.reason == STOP_EXIT ? (int)(s->outcome.exit_code >> 8 & 0xff) : 0, s->outcome.reason == STOP_EXIT ? "false" : "true");
-  bool first = true;
-  for (uint32_t i = 0; i < s->actor_count; i++) {
+  for (uint32_t number = 1; number <= s->actor_count; number++) {
+    uint32_t i = actor_number(s, number);
+    if (i == NOBODY) continue;
     const actor_t *a = &s->actors[i];
-    if (!a->number) continue;
-    fprintf(out, "%s{\"thread\":%u,\"name\":", first ? "" : ",", a->number);
+    fprintf(out, "%s{\"thread\":%u,\"name\":", number > 1 ? "," : "", number);
     json_string(out, a->name);
     fprintf(out, ",\"process\":%d,\"alive\":%s,\"waits\":%s,\"ends_the_program\":%s,\"stack\":", a->process,
             a->alive ? "true" : "false", a->alive && a->in_system ? "true" : "false", i == s->culprit ? "true" : "false");
     json_stack(out, &a->stack);
     fprintf(out, "}");
-    first = false;
   }
   fprintf(out, "],\"steps\":[");
   for (uint32_t i = 0; i < s->step_count; i++) {

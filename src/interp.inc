@@ -36,16 +36,18 @@
   }
 
 #if TRACED
-#define TRACE_ACCESS(va, size, kind, value, old)                                         \
+#define TRACE_ACCESS_AT(at, va, size, kind, value, old)                                  \
   do {                                                                                   \
     if (c->prv == PRV_U)                                                                 \
-      machine_user_access(c, &(access_t){PC(), va, value, old, (uint8_t)(size), (kind)}); \
+      machine_user_access(c, &(access_t){at, va, value, old, (uint8_t)(size), (kind)});  \
   } while (0)
+#define TRACE_ACCESS(va, size, kind, value, old) TRACE_ACCESS_AT(PC(), va, size, kind, value, old)
 #define TRACE_CALL(target, back) \
   do {                           \
     if (c->prv == PRV_U) machine_user_call(c, target, back); \
   } while (0)
 #else
+#define TRACE_ACCESS_AT(at, va, size, kind, value, old) (void)0
 #define TRACE_ACCESS(va, size, kind, value, old) (void)0
 #define TRACE_CALL(target, back) (void)0
 #endif
@@ -279,7 +281,7 @@ H(atomic) {
     if (!p) GO(trap);
     uint64_t v = size == 8 ? *(uint64_t *)p : SEXT32(*(uint32_t *)p);
     TRACE_ACCESS(va, size, ACCESS_ATOMIC_READ, v, v);
-    c->lr_addr = va, c->lr_value = v, c->lr_valid = true;
+    c->lr_addr = va, c->lr_value = v, c->lr_valid = true, c->lr_pc = PC();
     X(op->rd) = v;
     NEXT(2);
   }
@@ -292,7 +294,9 @@ H(atomic) {
     bool ok = c->lr_valid && c->lr_addr == va && c->lr_value == old;
     c->lr_valid = false;
     if (ok) {
-      TRACE_ACCESS(va, size, ACCESS_ATOMIC, b, old);
+      // Both halves count as one instruction, the first one. A thread that is stopped between
+      // them has to begin again, which is the same as being stopped before.
+      TRACE_ACCESS_AT((c->lr_pc ^ PC()) & PAGE_MASK ? PC() : c->lr_pc, va, size, ACCESS_ATOMIC, b, old);
       if (size == 8) *(uint64_t *)p = b;
       else *(uint32_t *)p = (uint32_t)b;
     }
@@ -705,6 +709,7 @@ void FN(cpu_run)(cpu_t *c, uint64_t budget) {
 #undef SEXT32
 #undef BRANCH
 #undef TRACE_ACCESS
+#undef TRACE_ACCESS_AT
 #undef TRACE_CALL
 #undef LOAD
 #undef STORE

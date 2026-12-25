@@ -42,14 +42,16 @@ static const char USAGE[] =
     "  --env NAME=VALUE      set a variable\n"
     "  --dir PATH            working directory\n"
     "  --user NAME           user to run as\n"
-    "  --memory MB           memory of the box (512, or more if the file system needs it)\n"
+    "  --memory MB           memory of the box, besides what its files take (512)\n"
     "\n"
     "How to search\n"
     "  --schedules N         give up after N schedules (10000)\n"
     "  --time SECONDS        give up after this time\n"
     "  --timeout SECONDS     a run that takes longer hangs (60; waiting costs no real time)\n"
+    "  --pause SECONDS       threads may be stopped for so long, so that timers expire (1)\n"
     "  --seed N              another sequence of random schedules (1)\n"
     "  --workers N           processes to use (one per processor)\n"
+    "  --search HOW          guided, or pct or random to compare it with (guided)\n"
     "\n"
     "What comes out\n"
     "  --save FILE           where to keep the failure (PROGRAM.world)\n"
@@ -80,8 +82,9 @@ typedef struct {
   const char *image, *root, *setup, *dir, *user, *save;
   const char *add[64], *env[256];
   int add_count, env_count;
+  enum strategy strategy;
   uint64_t memory, schedules, seed;
-  double time, timeout;
+  double time, timeout, pause;
   int workers;
   bool json, verbose;
   char **command;
@@ -94,14 +97,21 @@ static double number(const char *option, const char *text, double least) {
   return v;
 }
 
+static enum strategy strategy_named(const char *name) {
+  static const char *const names[] = {[SEARCH_GUIDED] = "guided", [SEARCH_PCT] = "pct", [SEARCH_RANDOM] = "random"};
+  for (int i = 0; i < 3; i++)
+    if (!strcmp(name, names[i])) return (enum strategy)i;
+  fail(EXIT_USAGE, "--search is guided, pct or random, not '%s'", name);
+}
+
 static options_t read_options(int argc, char **argv) {
   static const struct option longs[] = {
       {"image", 1, 0, 'i'},     {"root", 1, 0, 'r'},   {"add", 1, 0, 'a'},     {"setup", 1, 0, 's'},
       {"env", 1, 0, 'e'},       {"dir", 1, 0, 'd'},    {"user", 1, 0, 'u'},    {"memory", 1, 0, 'm'},
-      {"schedules", 1, 0, 'n'}, {"time", 1, 0, 't'},   {"timeout", 1, 0, 'T'}, {"seed", 1, 0, 'S'},
+      {"schedules", 1, 0, 'n'}, {"time", 1, 0, 't'},   {"timeout", 1, 0, 'T'}, {"pause", 1, 0, 'p'}, {"seed", 1, 0, 'S'},
       {"workers", 1, 0, 'w'},   {"save", 1, 0, 'o'},   {"json", 0, 0, 'j'},    {"verbose", 0, 0, 'v'},
-      {"help", 0, 0, 'h'},      {0}};
-  options_t o = {.schedules = 10000, .seed = 1, .timeout = 60, .workers = (int)sysconf(_SC_NPROCESSORS_ONLN)};
+      {"search", 1, 0, 'x'},    {"help", 0, 0, 'h'},   {0}};
+  options_t o = {.schedules = 10000, .seed = 1, .timeout = 60, .pause = 1, .workers = (int)sysconf(_SC_NPROCESSORS_ONLN)};
   int c, at;
   while ((c = getopt_long(argc, argv, "+", longs, &at)) != -1) {
     const char *name = c == '?' ? "" : longs[at].name;
@@ -124,8 +134,10 @@ static options_t read_options(int argc, char **argv) {
       case 'n': o.schedules = (uint64_t)number(name, optarg, 1); break;
       case 't': o.time = number(name, optarg, 0.001); break;
       case 'T': o.timeout = number(name, optarg, 0.001); break;
+      case 'p': o.pause = number(name, optarg, 0); break;
       case 'S': o.seed = (uint64_t)number(name, optarg, 0); break;
       case 'w': o.workers = (int)number(name, optarg, 1); break;
+      case 'x': o.strategy = strategy_named(optarg); break;
       case 'o': o.save = optarg; break;
       case 'j': o.json = true; break;
       case 'v': o.verbose = true; break;
@@ -346,9 +358,9 @@ static machine_t *start_box(const world_t *w, const text_t *guest, bool verbose)
   return m;
 }
 
+// While the guest unpacks its files they are there twice.
 static uint64_t memory_for(const options_t *o, size_t initrd) {
-  uint64_t least = (256ull << 20) + 3 * (uint64_t)initrd;
-  uint64_t size = o->memory ? o->memory : least > (512ull << 20) ? least : 512ull << 20;
+  uint64_t size = (o->memory ? o->memory : 512ull << 20) + 3 * (uint64_t)initrd;
   return (size + (2 << 20) - 1) & ~((2ull << 20) - 1);
 }
 
@@ -417,7 +429,7 @@ static void print_statistics(const search_t *s, double total) {
   printf("\"schedules\":%llu,\"different\":%llu,\"points\":%u,\"pairs\":%u,\"unseen_pairs\":%u,\"kept\":%u,\"single_switches\":%llu,\"single_switches_tried\":%llu,"
          "\"instructions_per_run\":%llu,\"seconds\":%.3f",
          (unsigned long long)s->done, (unsigned long long)s->different, s->b->points.count, s->pair_count, s->unseen_count, s->kept_count,
-         (unsigned long long)s->singles, (unsigned long long)s->singles_tried, (unsigned long long)(s->done ? s->instructions / s->done : 0), total);
+         (unsigned long long)s->singles, (unsigned long long)s->tried.used, (unsigned long long)(s->done ? s->instructions / s->done : 0), total);
 }
 
 static int test(options_t *o) {
@@ -434,7 +446,7 @@ static int test(options_t *o) {
 
   search_t s;
   failure_t failure = {0};
-  search_init(&s, &b, o->seed);
+  search_init(&s, &b, o->strategy, (uint64_t)(o->pause * 1e9), o->seed);
   bool found = false;
   while (!found && s.done < o->schedules && (!o->time || now() - start < o->time)) {
     found = search_step(&s, o->schedules - s.done, &failure);
@@ -476,7 +488,7 @@ static int test(options_t *o) {
   } else {
     printf("No failure in %llu schedules (%llu of them different), %.1f s.\n", (unsigned long long)s.done, (unsigned long long)s.different, now() - start);
     printf("  %u places where threads may meet; %llu of %llu possible single switches there were tried.\n", b.points.count,
-           (unsigned long long)s.singles_tried, (unsigned long long)s.singles);
+           (unsigned long long)s.tried.used, (unsigned long long)s.singles);
   }
   if (story) story_free(story);
   return found ? EXIT_FOUND : 0;
@@ -535,9 +547,12 @@ int main(int argc, char **argv) {
     printf("heisenbox " VERSION "\n");
     return 0;
   }
+  static char name[] = "heisenbox";
+  const char *command = argv[1];
+  argv[1] = name;  // getopt puts it into its messages
   options_t o = read_options(argc - 1, argv + 1);
-  if (!strcmp(argv[1], "test")) return test(&o);
-  if (!strcmp(argv[1], "replay")) return replay(&o);
-  if (!strcmp(argv[1], "run")) return run(&o);
-  fail(EXIT_USAGE, "there is no command '%s'. Try 'heisenbox --help'.", argv[1]);
+  if (!strcmp(command, "test")) return test(&o);
+  if (!strcmp(command, "replay")) return replay(&o);
+  if (!strcmp(command, "run")) return run(&o);
+  fail(EXIT_USAGE, "there is no command '%s'. Try 'heisenbox --help'.", command);
 }

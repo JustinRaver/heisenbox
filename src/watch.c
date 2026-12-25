@@ -64,6 +64,7 @@ static void watch_resumed(observer_t *o, machine_t *m) {
   system_t *s = &w->systems[at % MOST_SYSTEMS];
   s->result = m->cpu.x[10];
   s->returned = true;
+  if (s->waited) s->returned_at = w->order++;
   if (!s->path[0]) read_path(m, s);  // the page may have been absent before the kernel read it
 }
 
@@ -141,7 +142,9 @@ static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
   if (!w->second) return;
   const schedule_t *s = &m->schedule;
   cpu_read_physical(&m->cpu, s->threads[choice->to].comm, w->threads[choice->to].comm, 16);
-  if (choice->to == choice->from && !s->delay) return;
+  uint64_t calling = w->threads[choice->from].calling;
+  if (choice->why == WHY_BLOCK && calling && calling + MOST_SYSTEMS > w->system_count) w->systems[(calling - 1) % MOST_SYSTEMS].waited = true;
+  if (choice->to == choice->from && choice->why != WHY_POINT) return;
   if (w->change_count == w->change_cap) {
     w->change_cap = w->change_cap ? w->change_cap * 2 : 256;
     w->changes = realloc(w->changes, w->change_cap * sizeof *w->changes);

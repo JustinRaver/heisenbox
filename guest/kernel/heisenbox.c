@@ -12,6 +12,7 @@
 #include <linux/init.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
+#include <linux/preempt.h>
 #include <linux/sched.h>
 #include <linux/sched/task_stack.h>
 #include <linux/uaccess.h>
@@ -21,7 +22,7 @@
 #define EXTENSION 0x09484258
 
 enum { CALL_CHOOSE, CALL_EVENT, CALL_OUTPUT, CALL_INPUT, CALL_START, CALL_EXIT };
-enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD };
+enum { EVENT_FORK, EVENT_EXEC, EVENT_EXIT, EVENT_MMAP, EVENT_WAKE, EVENT_YIELD, EVENT_TIMER };
 enum { IOCTL_STREAM = 0x4801, IOCTL_START = 0x4802, IOCTL_EXIT = 0x4803 };
 
 static bool present __ro_after_init;
@@ -98,6 +99,13 @@ void heisenbox_mmap(struct vm_area_struct *vma)
 	if (!IS_ERR(path))
 		tell(EVENT_MMAP, current, vma->vm_start, vma->vm_end,
 		     (u64)vma->vm_pgoff << PAGE_SHIFT | !!(vma->vm_flags & VM_EXEC), __pa(path));
+}
+
+/* A program starts a timer, or waits with a timeout, that ends in so many nanoseconds. */
+void heisenbox_timer(s64 ns)
+{
+	if (in_task() && !(current->flags & PF_KTHREAD) && ns > 0)
+		tell(EVENT_TIMER, current, ns, 0, 0, 0);
 }
 
 static int device_open(struct inode *inode, struct file *file)

@@ -148,6 +148,8 @@ void profile_run(box_t *b, const plan_t *plan, profile_t *result) {
   m->observer = &w.observer;
   for (int pass = 0; pass < 2; pass++) {
     w.second = pass == 1;
+    for (uint32_t i = 0; i < w.locks.word_count; i++)
+      if (!shared_conflicts(&w.shared, (uint32_t)(w.locks.words[i].place >> 3))) w.locks.words[i].no_lock = true;
     locks_begin(&w.locks);
     shared_forget(&w.shared);
     box_run(b, plan);

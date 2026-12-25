@@ -44,7 +44,7 @@ void files_free(files_t *f) {
 }
 
 names_t names_of(const machine_t *m, const files_t *files) {
-  names_t n = {.files = files, .mapping_count = m->mapping_count, .thread_count = m->schedule.thread_count};
+  names_t n = {.files = files, .mapping_count = m->mapping_count, .thread_count = m->schedule.thread_count, .older = m->schedule.older};
   n.mappings = malloc(n.mapping_count * sizeof *n.mappings + 1);
   n.threads = malloc(n.thread_count * sizeof *n.threads + 1);
   if (!n.mappings || !n.threads) abort();

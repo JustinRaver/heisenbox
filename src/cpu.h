@@ -131,7 +131,7 @@ struct cpu {
   uint64_t sie_bit, spie, spp, sum, mxr;
   uint64_t sie, sip;
   uint64_t stvec, sscratch, sepc, scause, stval, satp, scounteren, senvcfg;
-  uint64_t lr_addr, lr_value;
+  uint64_t lr_addr, lr_value, lr_pc;
 
   // What the interpreter keeps for itself.
   data_tlb_t *data;        // translation tables of the current privilege

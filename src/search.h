@@ -1,9 +1,10 @@
 // Looks for a schedule that makes the program under test fail.
 //
-// Schedule 0 is the default order. After it come schedules with a single forced switch, random
-// ones, and variations of kept ones: a schedule is kept if threads met in it as they never did
-// before, or if it led to new code. They are tried in generations. Each generation depends
-// only on those before it, so the result does not depend on the number of workers.
+// Schedule 0 is the default order. After it come three kinds in turn: the default order with a
+// single forced switch; random ones; and variations of kept ones, where a schedule is kept if
+// threads met in it as they never did before, or if it led to new code. They are tried in
+// generations. Each generation depends only on those before it, so the result does not depend
+// on the number of workers.
 #ifndef HEISENBOX_SEARCH_H
 #define HEISENBOX_SEARCH_H
 
@@ -11,6 +12,7 @@
 #include "coverage.h"
 
 #define MOST_KINDS 8
+#define MOST_PAUSES 6
 
 // How often a run met each point: in all, and while another thread could have run.
 typedef struct {
@@ -26,8 +28,16 @@ typedef struct {
   bool new_code, profiled;
 } kept_t;
 
+// Only the first one learns from its runs. The others are there to compare it with.
+enum strategy {
+  SEARCH_GUIDED,
+  SEARCH_PCT,             // random priorities, lowered at two random points
+  SEARCH_RANDOM,          // switches at random points
+};
+
 typedef struct {
   box_t *b;
+  enum strategy strategy;
   uint64_t seed;
   uint64_t done;          // schedules tried so far, which is also the number of the next one
   uint64_t instructions, profile_cost;
@@ -45,9 +55,12 @@ typedef struct {
   uint64_t choices;       // in the default order
   hits_t in_order;        // the same
   uint32_t kind[MOST_KINDS], kinds;  // of threads
-  uint32_t *tried;        // by point: how many of the single switches there have been tried
-  uint64_t singles, singles_tried;
-  uint32_t level, cursor;
+  uint64_t timers[TIMERS], longest_pause;
+  uint64_t pause[MOST_PAUSES];  // each lets some timer of the program expire, the longest first
+  uint32_t pauses;
+  map_t tried;            // the single switches that have been tried
+  uint64_t singles;       // how many there are
+  uint32_t level, cursor, highest;
   bool open_done;         // the single switches at open points have all been tried
 
   hits_t most;            // the highest numbers of all kept runs
@@ -67,7 +80,8 @@ typedef struct {
   departures_t departures;
 } failure_t;
 
-void search_init(search_t *s, box_t *b, uint64_t seed);
+// A thread is never stopped for longer than `longest_pause` nanoseconds.
+void search_init(search_t *s, box_t *b, enum strategy strategy, uint64_t longest_pause, uint64_t seed);
 
 // Tries the next generation, at most so many schedules. Returns true if one of them fails;
 // of several it reports the one with the lowest number.
@@ -76,14 +90,15 @@ bool search_step(search_t *s, uint64_t most, failure_t *failure);
 // Shortens a failing schedule until every departure in it is needed.
 void shrink(const search_t *s, failure_t *failure);
 
-// The n-th hit of a point in the default order as a schedule with one forced switch, to a
-// thread of a certain kind.
+// The default order with one forced switch at the n-th hit of a point: either to a thread of a
+// certain kind, or a pause that lets the timers of the others expire.
 typedef struct {
   uint32_t point, hit, next;
+  uint64_t pause;
 } single_t;
 plan_t single_plan(single_t single);
 
-// Lists them, those at open points first: the first hit of each point for every kind, then
+// Lists them, those at open points first: the first hit of each point in every variant, then
 // the second of each, and so on, so that no loop can crowd out the rest.
 uint64_t list_singles(const search_t *s, single_t *list, uint64_t most);
 

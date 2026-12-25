@@ -30,5 +30,6 @@ void heisenbox_fork(struct task_struct *child);
 void heisenbox_exec(void);
 void heisenbox_exit(struct task_struct *p, long code);
 void heisenbox_mmap(struct vm_area_struct *vma);
+void heisenbox_timer(s64 ns);
 
 #endif

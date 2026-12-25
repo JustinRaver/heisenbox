@@ -3,12 +3,14 @@
 
 #define MOST_JOBS 4000
 #define MOST_NAMES 32
+#define LEAST_WORK 100000000000ull  // instructions that may be spent even if the search took less
+#define NOT_FOUND UINT64_MAX
 
 typedef struct {
   const outcome_t *target;
   const departures_t *all;
   enum { WHOLE, WITHOUT_PART, ONLY_ONE, ONLY_TWO, OTHER_WAY, SINGLE_SWITCH } what;
-  uint64_t parts;
+  uint64_t parts, from;    // the list is cut into so many parts; the first one to leave out
   const single_t *singles;
   uint32_t name[MOST_NAMES], names;  // of the threads
 } attempt_t;
@@ -36,7 +38,7 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
     memcpy(list, all, n * sizeof *list);
     count = n;
   } else if (a->what == WITHOUT_PART) {
-    uint64_t from = job * n / a->parts, to = (job + 1) * n / a->parts;
+    uint64_t part = (a->from + job) % a->parts, from = part * n / a->parts, to = (part + 1) * n / a->parts;
     for (uint32_t i = 0; i < n; i++)
       if (i < from || i >= to) list[count++] = all[i];
   } else if (a->what == ONLY_ONE) {
@@ -49,6 +51,7 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
   } else if (a->what == OTHER_WAY) {
     other_way_t o = other_way(a, job);
     if (o.first > o.second || o.changed == o.first || o.changed == o.second || all[o.changed].next == o.next) return false;
+    if (all[o.changed].why == WHY_POINT && all[o.changed].thread == o.next) return false;  // no departure
     for (uint32_t i = 0; i < n; i++) {
       if (i == o.first || i == o.second) continue;
       list[count] = all[i];
@@ -61,71 +64,96 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
   return outcome_same(a->target, &outcome);
 }
 
+// The effort is counted in instructions, not in seconds, so that the result is the same on
+// every computer.
+typedef struct {
+  box_t *b;
+  uint64_t each, left;     // what one run costs, and what may still be spent
+} effort_t;
+
+// Returns the lowest job that fails like the target.
+static uint64_t try_jobs(effort_t *e, uint64_t jobs, attempt_t *a) {
+  uint64_t most = e->left / e->each;
+  if (jobs > most) jobs = most;
+  uint64_t found = jobs ? box_run_jobs(e->b, jobs, try_smaller, a) : 0;
+  e->left -= (found < jobs ? found + 1 : jobs) * e->each;
+  return found < jobs ? found : NOT_FOUND;
+}
+
 static void remove_range(departures_t *d, uint32_t from, uint32_t to) {
   memmove(d->list + from, d->list + to, (d->count - to) * sizeof *d->list);
   d->count -= to - from;
 }
 
-// Delta debugging (Zeller and Hildebrandt, 2002): leaves out ever smaller parts.
-static void leave_out(box_t *b, const outcome_t *target, departures_t *d) {
+// Delta debugging (Zeller and Hildebrandt, 2002): leaves out ever smaller parts. After a
+// success it goes on with the next part. The earlier ones have their turn again after the last.
+static void leave_out(effort_t *e, const outcome_t *target, departures_t *d) {
   attempt_t a = {.target = target, .all = d, .what = WITHOUT_PART};
   for (a.parts = 1; d->count;) {
     if (a.parts > d->count) a.parts = d->count;
-    uint64_t found = box_run_jobs(b, a.parts, try_smaller, &a);
-    if (found < a.parts) {
-      remove_range(d, (uint32_t)(found * d->count / a.parts), (uint32_t)((found + 1) * d->count / a.parts));
+    uint64_t found = try_jobs(e, a.parts, &a);
+    if (found != NOT_FOUND) {
+      uint64_t part = (a.from + found) % a.parts;
+      remove_range(d, (uint32_t)(part * d->count / a.parts), (uint32_t)((part + 1) * d->count / a.parts));
       a.parts = a.parts > 2 ? a.parts - 1 : 2;
+      a.from = part % a.parts;
     } else if (a.parts >= d->count) {
       return;
     } else {
       a.parts *= 2;
+      a.from = 0;
     }
   }
 }
 
-static void go_other_ways(box_t *b, const outcome_t *target, departures_t *d) {
+static void go_other_ways(effort_t *e, const outcome_t *target, departures_t *d) {
   attempt_t a = {.target = target, .all = d, .what = OTHER_WAY};
-  const schedule_t *s = &b->m->schedule;
+  const schedule_t *s = &e->b->m->schedule;
   outcome_t outcome;
-  free(box_record(b, &(plan_t){.list = d->list, .count = d->count}, &outcome).list);
+  free(box_record(e->b, &(plan_t){.list = d->list, .count = d->count}, &outcome).list);
   for (uint32_t i = 0; i < s->thread_count && a.names < MOST_NAMES; i++)
     if (!s->threads[i].system) a.name[a.names++] = s->threads[i].name;
   while (d->count > 1) {
     uint64_t jobs = (uint64_t)d->count * d->count * d->count * a.names;
-    uint64_t found = jobs <= MOST_JOBS ? box_run_jobs(b, jobs, try_smaller, &a) : jobs;
-    if (found == jobs) return;
+    uint64_t found = jobs <= MOST_JOBS ? try_jobs(e, jobs, &a) : NOT_FOUND;
+    if (found == NOT_FOUND) return;
     other_way_t o = other_way(&a, found);
     d->list[o.changed].next = o.next;
     if (o.second != o.first) remove_range(d, o.second, o.second + 1);
     remove_range(d, o.first, o.first + 1);
-    leave_out(b, target, d);
+    leave_out(e, target, d);
   }
 }
 
+// Most failures need a single departure, so this is worth a try before all others.
+static bool one_is_enough(effort_t *e, const outcome_t *target, departures_t *d) {
+  attempt_t a = {.target = target, .all = d, .what = ONLY_ONE};
+  uint64_t found = d->count <= MOST_JOBS ? try_jobs(e, d->count, &a) : NOT_FOUND;
+  if (found == NOT_FOUND) return false;
+  d->list[0] = d->list[found];
+  d->count = 1;
+  return true;
+}
+
 // Every departure is needed now, but another schedule may need fewer: one forced switch, or
-// one or two others of the full list.
-static void look_elsewhere(const search_t *s, const outcome_t *target, const departures_t *all, departures_t *d) {
+// two others of the full list.
+static void look_elsewhere(effort_t *e, const search_t *s, const outcome_t *target, const departures_t *all, departures_t *d) {
   static single_t singles[MOST_JOBS];
   attempt_t a = {.target = target, .all = all, .what = SINGLE_SWITCH, .singles = singles};
   if (d->count > 1) {
-    uint64_t jobs = list_singles(s, singles, MOST_JOBS), found = box_run_jobs(s->b, jobs, try_smaller, &a);
-    if (found < jobs) {
+    uint64_t jobs = list_singles(s, singles, MOST_JOBS), found = try_jobs(e, jobs, &a);
+    if (found != NOT_FOUND) {
       outcome_t outcome;
       plan_t plan = single_plan(singles[found]);
       free(d->list);
-      *d = box_record(s->b, &plan, &outcome);
+      *d = box_record(e->b, &plan, &outcome);
     }
-  }
-  a.what = ONLY_ONE;
-  if (d->count > 1 && all->count <= MOST_JOBS) {
-    uint64_t found = box_run_jobs(s->b, all->count, try_smaller, &a);
-    if (found < all->count) d->list[0] = all->list[found], d->count = 1;
   }
   a.what = ONLY_TWO;
   uint64_t jobs = (uint64_t)all->count * (all->count - 1) / 2;
   if (d->count > 2 && jobs <= MOST_JOBS) {
-    uint64_t found = box_run_jobs(s->b, jobs, try_smaller, &a);
-    if (found == jobs) return;
+    uint64_t found = try_jobs(e, jobs, &a);
+    if (found == NOT_FOUND) return;
     uint32_t first = 0;
     for (uint64_t row = all->count - 1; found >= row; row--) found -= row, first++;
     d->list[0] = all->list[first];
@@ -154,9 +182,13 @@ void shrink(const search_t *s, failure_t *failure) {
   departures_t *d = &failure->departures, all = {malloc(d->count * sizeof *d->list + 1), d->count};
   if (!all.list) abort();
   if (d->count) memcpy(all.list, d->list, d->count * sizeof *d->list);
-  leave_out(b, &failure->outcome, d);
-  go_other_ways(b, &failure->outcome, d);
-  if (all.count) look_elsewhere(s, &failure->outcome, &all, d);
+  effort_t e = {.b = b, .each = failure->outcome.instructions - b->skipped + 1};
+  e.left = s->instructions * 2 > LEAST_WORK ? s->instructions * 2 : LEAST_WORK;
+  if (!one_is_enough(&e, &failure->outcome, d)) {
+    leave_out(&e, &failure->outcome, d);
+    go_other_ways(&e, &failure->outcome, d);
+    if (all.count) look_elsewhere(&e, s, &failure->outcome, &all, d);
+  }
   shorten_delays(b, &failure->outcome, d);
 
   // A departure may name a thread that cannot run then. Writes down what really happens.

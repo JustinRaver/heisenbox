@@ -43,3 +43,22 @@ syscall_t syscall_info(uint64_t number) {
   if (number < sizeof calls / sizeof *calls && calls[number].name) return calls[number];
   return (syscall_t){NULL, -1, -1, 0};
 }
+
+static const char *const errors[] = {
+    [1] = "EPERM", [2] = "ENOENT", [3] = "ESRCH", [4] = "EINTR", [5] = "EIO", [6] = "ENXIO", [7] = "E2BIG", [8] = "ENOEXEC",
+    [9] = "EBADF", [10] = "ECHILD", [11] = "EAGAIN", [12] = "ENOMEM", [13] = "EACCES", [14] = "EFAULT", [16] = "EBUSY",
+    [17] = "EEXIST", [18] = "EXDEV", [19] = "ENODEV", [20] = "ENOTDIR", [21] = "EISDIR", [22] = "EINVAL", [23] = "ENFILE",
+    [24] = "EMFILE", [25] = "ENOTTY", [26] = "ETXTBSY", [27] = "EFBIG", [28] = "ENOSPC", [29] = "ESPIPE", [30] = "EROFS",
+    [31] = "EMLINK", [32] = "EPIPE", [34] = "ERANGE", [35] = "EDEADLK", [36] = "ENAMETOOLONG", [37] = "ENOLCK",
+    [38] = "ENOSYS", [39] = "ENOTEMPTY", [40] = "ELOOP", [42] = "ENOMSG", [43] = "EIDRM", [61] = "ENODATA", [62] = "ETIME",
+    [71] = "EPROTO", [75] = "EOVERFLOW", [88] = "ENOTSOCK", [90] = "EMSGSIZE", [92] = "ENOPROTOOPT", [95] = "EOPNOTSUPP",
+    [97] = "EAFNOSUPPORT", [98] = "EADDRINUSE", [99] = "EADDRNOTAVAIL", [100] = "ENETDOWN", [101] = "ENETUNREACH",
+    [103] = "ECONNABORTED", [104] = "ECONNRESET", [105] = "ENOBUFS", [106] = "EISCONN", [107] = "ENOTCONN",
+    [110] = "ETIMEDOUT", [111] = "ECONNREFUSED", [113] = "EHOSTUNREACH", [114] = "EALREADY", [115] = "EINPROGRESS",
+    [116] = "ESTALE", [122] = "EDQUOT", [125] = "ECANCELED", [130] = "EOWNERDEAD", [131] = "ENOTRECOVERABLE",
+};
+
+const char *error_name(uint64_t result) {
+  uint64_t number = -result;
+  return number < sizeof errors / sizeof *errors ? errors[number] : NULL;
+}

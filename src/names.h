@@ -41,6 +41,7 @@ typedef struct {
   uint32_t mapping_count;
   thread_t *threads;
   uint32_t thread_count;
+  uint32_t older;          // how many of them existed when the test began
 } names_t;
 
 // Gets the programs that have been executed so far. Starts other runs for that.

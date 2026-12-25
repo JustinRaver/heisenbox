@@ -1,4 +1,5 @@
-// Names of Linux system calls on riscv64, and which of their arguments is a path.
+// Names of Linux system calls on riscv64, which of their arguments is a path, and names of the
+// errors that they return.
 #ifndef HEISENBOX_SYSCALLS_H
 #define HEISENBOX_SYSCALLS_H
 
@@ -12,5 +13,6 @@ typedef struct {
 } syscall_t;
 
 syscall_t syscall_info(uint64_t number);
+const char *error_name(uint64_t result);  // null if the call has not failed, or nobody knows this error
 
 #endif

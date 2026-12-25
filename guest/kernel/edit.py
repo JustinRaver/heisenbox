@@ -106,6 +106,21 @@ static struct sched_entity *heisenbox_pick(struct cfs_rq *cfs_rq)
     ("fs/exec.c", "\tperf_event_exec();\n", "\tperf_event_exec();\n\theisenbox_exec();\n"),
     ("mm/vma.c", '#include "vma.h"\n', '#include <linux/heisenbox.h>\n\n#include "vma.h"\n'),
     ("mm/vma.c", "\tvm_flags_t vm_flags = vma->vm_flags;\n\n\tperf_event_mmap(vma);\n", "\tvm_flags_t vm_flags = vma->vm_flags;\n\n\tperf_event_mmap(vma);\n\theisenbox_mmap(vma);\n"),
+    ("kernel/time/hrtimer.c", "#include <linux/hrtimer.h>\n", "#include <linux/heisenbox.h>\n#include <linux/hrtimer.h>\n"),
+    ("kernel/time/hrtimer.c", """\
+	if (__hrtimer_start_range_ns(timer, tim, delta_ns, mode, base))
+		hrtimer_reprogram(timer, true);
+
+	unlock_hrtimer_base(timer, &flags);
+""", """\
+	if (__hrtimer_start_range_ns(timer, tim, delta_ns, mode, base))
+		hrtimer_reprogram(timer, true);
+	heisenbox_timer(hrtimer_expires_remaining(timer));
+
+	unlock_hrtimer_base(timer, &flags);
+"""),
+    ("kernel/time/sleep_timeout.c", "#include <linux/delay.h>\n", "#include <linux/delay.h>\n#include <linux/heisenbox.h>\n"),
+    ("kernel/time/sleep_timeout.c", "	expire = timeout + jiffies;\n", "	expire = timeout + jiffies;\n	heisenbox_timer(jiffies_to_nsecs(timeout));\n"),
     ("drivers/irqchip/irq-riscv-intc.c", "#include <linux/cpu.h>\n", "#include <linux/cpu.h>\n#include <linux/heisenbox.h>\n"),
     ("drivers/irqchip/irq-riscv-intc.c", """\
 	unsigned long cause = regs->cause & ~CAUSE_IRQ_FLAG;

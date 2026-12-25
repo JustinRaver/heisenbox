@@ -31,7 +31,7 @@ typedef struct {
 
 typedef struct {
   char name[96];           // the function it started with, or the name it gave itself
-  uint32_t number;         // 1 is the first thread of the test
+  uint32_t number;         // 1 is the first thread of the test, 0 is nobody that matters
   int32_t pid, process;
   bool alive;              // when the run was over
   bool in_system;          // it waited in the kernel then

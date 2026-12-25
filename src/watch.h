@@ -56,7 +56,8 @@ typedef struct {
 typedef struct {
   uint64_t order, pc, number, arg[6], result;
   uint32_t thread;
-  bool returned;
+  bool returned, waited;   // it waited if other threads had to run before it could return
+  uint64_t returned_at;    // position of the return, only if it waited
   char path[80];
   uint64_t back[NEAR_FRAMES];
   uint8_t depth;
