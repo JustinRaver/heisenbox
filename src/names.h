@@ -56,6 +56,9 @@ typedef struct {
 void files_read(files_t *f, box_t *b);
 void files_free(files_t *f);
 
+// Any file of the box, as it was before the test began; nothing if it is not there. Starts another run.
+text_t fetch_file(box_t *b, const char *path);
+
 // Remembers the run that has just ended.
 names_t names_of(const machine_t *m, files_t *files);
 void names_free(names_t *n);

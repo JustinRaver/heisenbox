@@ -7,6 +7,7 @@
 #include "box.h"
 #include "heap.h"
 #include "names.h"
+#include "python.h"
 #include "shared.h"
 
 typedef struct {
@@ -111,10 +112,12 @@ struct watch {
   map_t executed;          // how often, by thread, instruction and place
   system_t *systems;       // a ring, too
   uint64_t system_count;
+  python_trace_t python;
   moments_t *moments;      // null if nobody wants to look
   bool hangs;              // known before the run: what it does for ever must not push out how it came to that
+  uint64_t last_departure; // the same: the instruction at which it departs from the default order for the last time
   bool full;               // nothing more is written down
-  uint64_t departed_at, entries_then, systems_then;  // the last departure
+  uint64_t departed_at, entries_then, systems_then;  // the last departure so far
 };
 
 #define MOST_ENTRIES (1u << 17)

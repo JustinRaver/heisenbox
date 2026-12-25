@@ -64,7 +64,11 @@ static void place_text(const trace_t *t, const char *known, char *out, size_t si
 }
 
 static void script_text(const script_t *s, char *out, size_t size) {
-  snprintf(out, size, "%s:%d %s", base_name(s->file), s->line, s->function);
+  snprintf(out, size, "%s:%d %s%s%s", base_name(s->file), s->line, s->function, s->called ? ", in " : "", s->called ? s->called : "");
+}
+
+static void line_text(const step_t *s, char *out, size_t size) {
+  snprintf(out, size, "%s:%d  %s", base_name(s->script.file), s->script.line, s->source ? s->source : s->script.function);
 }
 
 // Four and eight bytes are rather a number with a sign than without one, for the instructions that read them
@@ -131,6 +135,8 @@ static void step_text(const story_t *story, const step_t *s, char *out, size_t s
     case STEP_STOP: stop_text(s, out, size); break;
     case STEP_GO: go_text(story, s, out, size); break;
     case STEP_SKIPPED: snprintf(out, size, "(%u more uses of %s)", s->skipped, s->memory); break;
+    case STEP_LINE: line_text(s, out, size); break;
+    case STEP_LINES_SKIPPED: snprintf(out, size, "(%u more lines)", s->skipped); break;
   }
 }
 
@@ -225,6 +231,12 @@ static void put_difference(layout_t *l, const story_t *s, const step_t *step) {
   put(l, s, step->thread, dim(l->color), line);
 }
 
+static void put_other_way(layout_t *l, const story_t *s, const step_t *step) {
+  char line[300];
+  snprintf(line, sizeof line, "  a run that passes goes on with %s:%d here", base_name(step->goes_on.file), step->goes_on.line);
+  put(l, s, step->thread, bold(l->color), line);
+}
+
 static void print_steps(const story_t *s, FILE *out, int width, bool color) {
   layout_t l = {.out = out, .color = color, .last = NOBODY};
   for (uint32_t i = 0; i < s->step_count && l.columns < 16; i++) {
@@ -250,9 +262,10 @@ static void print_steps(const story_t *s, FILE *out, int width, bool color) {
     char text[300], line[320];
     step_text(s, step, text, sizeof text);
     snprintf(line, sizeof line, "%s%s", step->kind == STEP_STOP ? "|| " : step->kind == STEP_GO ? "|> " : "", text);
-    put(&l, s, step->thread, switches ? bold(color) : step->kind == STEP_SKIPPED ? dim(color) : "", line);
+    put(&l, s, step->thread, switches ? bold(color) : step->kind == STEP_SKIPPED || step->kind == STEP_LINES_SKIPPED ? dim(color) : "", line);
     if (has_place(step)) put_place(&l, s, step);
     if (step->differs) put_difference(&l, s, step);
+    if (step->goes_on.file) put_other_way(&l, s, step);
   }
 }
 
@@ -423,8 +436,8 @@ static void json_stack(FILE *out, const trace_t *t) {
   fprintf(out, "]");
 }
 
-static void json_script(FILE *out, const script_t *s) {
-  fprintf(out, ",\"script\":");
+static void json_script(FILE *out, const char *key, const script_t *s) {
+  fprintf(out, ",\"%s\":", key);
   if (!s->function) {
     fprintf(out, "null");
     return;
@@ -433,11 +446,12 @@ static void json_script(FILE *out, const script_t *s) {
   json_string(out, s->file);
   fprintf(out, ",\"line\":%d,\"function\":", s->line);
   json_string(out, s->function);
+  if (s->called) fprintf(out, ",\"called\":"), json_string(out, s->called);
   fprintf(out, "}");
 }
 
 void story_print_json(const story_t *s, FILE *out) {
-  static const char *const kinds[] = {"access", "system-call", "stop", "continue", "skipped"};
+  static const char *const kinds[] = {"access", "system-call", "stop", "continue", "skipped", "line", "skipped-lines"};
   static const char *const whys[] = {"forced", "passed-over", "woke-another", "yield", "tick"};
   static const char *const accesses[] = {"read", "write", "atomic-read", "atomic"};
   char text[300];
@@ -459,7 +473,7 @@ void story_print_json(const story_t *s, FILE *out) {
       json_string(out, text);
       if (a->stack.count) json_place(out, "place", &a->stack, &a->script);
     }
-    if (s->scripted) json_script(out, &a->script);
+    if (s->scripted) json_script(out, "script", &a->script);
     fprintf(out, "}");
   }
   fprintf(out, "],\"steps\":[");
@@ -472,6 +486,9 @@ void story_print_json(const story_t *s, FILE *out) {
     if (t->kind == STEP_STOP) fprintf(out, ",\"reason\":\"%s\",\"delay_ns\":%llu", whys[t->why], (unsigned long long)t->delay);
     if (t->kind == STEP_SYSCALL) fprintf(out, ",\"call\":"), json_string(out, t->call);
     if (t->kind == STEP_SKIPPED) fprintf(out, ",\"count\":%u,\"memory\":", t->skipped), json_string(out, t->memory);
+    if (t->kind == STEP_LINES_SKIPPED) fprintf(out, ",\"count\":%u", t->skipped);
+    if (t->kind == STEP_LINE) fprintf(out, ",\"source\":"), json_string(out, t->source);
+    if (t->goes_on.file) json_script(out, "passing_run_goes_on", &t->goes_on);
     if (t->kind == STEP_ACCESS) {
       fprintf(out, ",\"access\":\"%s\",\"memory\":", accesses[t->access]);
       json_string(out, t->memory);
@@ -503,7 +520,7 @@ void story_print_json(const story_t *s, FILE *out) {
       fprintf(out, ",\"stack\":");
       json_stack(out, &t->stack);
     }
-    if (s->scripted) json_script(out, &t->script);
+    if (s->scripted) json_script(out, "script", &t->script);
     fprintf(out, "}");
   }
   fprintf(out, "],\"blocks\":[");

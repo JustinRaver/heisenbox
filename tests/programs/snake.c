@@ -1,6 +1,7 @@
 // Pretends to be CPython 3.13 or 3.14: has its _PyRuntime with the table of offsets, and keeps
 // thread states, frames and code objects. In them two threads of a "pool.py" race like counter.c.
-// snake VERSION [DAMAGE]: with 3.13 the lost update ends it with 1, with 3.14 it hangs.
+// snake VERSION [DAMAGE]: with 3.13 the lost update ends it with 1, with 3.14 it hangs. "long" is no damage: the
+// main thread goes over 200 lines first, and who sees that the balance has changed goes on with another line.
 #define _GNU_SOURCE
 #include <pthread.h>
 #include <stddef.h>
@@ -242,6 +243,7 @@ static void damage(const char *how) {
 
 static int balance = 100;
 static const char *how_damaged = "";
+static int is_long;
 
 static void *spend(void *argument) {
   python_thread_t *t = argument;
@@ -251,15 +253,18 @@ static void *spend(void *argument) {
   int before = balance;
   at(t, &take_code, 1);
   balance = before - t->amount;
+  if (is_long) at(t, &take_code, before < 100 ? 2 : 4);
   return NULL;
 }
 
 int main(int argc, char **argv) {
   int minor = argc > 1 && !strcmp(argv[1], "3.13") ? 13 : 14;
   if (argc > 2) how_damaged = argv[2];
+  is_long = !strcmp(how_damaged, "long");
   make_runtime(minor);
   enter(&python_threads[0], &states[0], &module_code);
   at(&python_threads[0], &module_code, 4);
+  for (int i = 0; is_long && i < 200; i++) at(&python_threads[0], &module_code, i % 2);
   damage(how_damaged);
 
   pthread_t threads[2];

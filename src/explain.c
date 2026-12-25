@@ -15,6 +15,7 @@ typedef struct {
   uint64_t *orders;        // of the steps of the story
   uint32_t cap;
   const entry_t *decisive; // what the thread that failed has read and would not have read in a run that passes, or null
+  bool in_lines;           // the lines of a script tell what happens, so the memory of its interpreter does not matter
 } telling_t;
 
 // ---- names of memory ----
@@ -151,6 +152,14 @@ static trace_t stack_of(const names_t *n, const entry_t *e) {
 
 static bool own_code(const names_t *n, const entry_t *e) { return source_of(n, e->thread, e->age, e->access.pc) == OWN_SOURCE; }
 
+static bool called_by_own_code(const names_t *n, const entry_t *e) {
+  trace_t stack = stack_of(n, e);
+  bool own = false;
+  for (uint32_t i = 0; i < stack.count; i++) own |= stack.frame[i].source == OWN_SOURCE;
+  free_trace(&stack);
+  return own;
+}
+
 // Memory that the user's own code reads and writes matters more than what a library does with
 // it, and the inside of a lock or of malloc matters least.
 enum { HEADER_REMOTENESS = 100, LIBRARY_REMOTENESS = 200, ATOMIC_REMOTENESS = 300, ALLOCATOR_REMOTENESS = 350, FOREIGN = 1000 };
@@ -230,12 +239,8 @@ static int find_conflict(const pause_t *p, const telling_t *t, bool look_before,
   return found_remoteness;
 }
 
-static step_t *tell(telling_t *t, uint64_t order, step_t step) {
+static step_t *insert_step(telling_t *t, uint32_t at, uint64_t order, step_t step) {
   story_t *s = t->story;
-  uint32_t at = s->step_count;
-  while (at && t->orders[at - 1] > order) at--;
-  if (at && t->orders[at - 1] == order && step.kind == STEP_STOP && s->steps[at - 1].kind == STEP_GO) at--;  // one stops, then another goes on
-  if (at && t->orders[at - 1] == order && s->steps[at - 1].kind == step.kind && s->steps[at - 1].thread == step.thread) return NULL;  // told already
   if (s->step_count == t->cap) {
     t->cap = t->cap ? t->cap * 2 : 32;
     s->steps = realloc(s->steps, t->cap * sizeof *s->steps);
@@ -248,6 +253,15 @@ static step_t *tell(telling_t *t, uint64_t order, step_t step) {
   t->orders[at] = order;
   s->steps[at] = step;
   return &s->steps[at];
+}
+
+static step_t *tell(telling_t *t, uint64_t order, step_t step) {
+  const story_t *s = t->story;
+  uint32_t at = s->step_count;
+  while (at && t->orders[at - 1] > order) at--;
+  if (at && t->orders[at - 1] == order && step.kind == STEP_STOP && s->steps[at - 1].kind == STEP_GO) at--;  // one stops, then another goes on
+  if (at && t->orders[at - 1] == order && s->steps[at - 1].kind == step.kind && s->steps[at - 1].thread == step.thread) return NULL;  // told already
+  return insert_step(t, at, order, step);
 }
 
 static bool after_free(const telling_t *t, const entry_t *e, const trace_t *stack) {
@@ -340,6 +354,8 @@ static bool is_overwritten(const telling_t *t, const pause_t *p, uint64_t entry)
 // Tells what everybody did to one piece of memory around a pause.
 static void tell_conflict(telling_t *t, const pause_t *p) {
   const watch_t *w = t->w;
+  if (t->in_lines && !(p->before != NONE && called_by_own_code(t->n, entry_at(w, p->before))) &&
+      !(p->after != NONE && called_by_own_code(t->n, entry_at(w, p->after)))) return;
   if (p->before != NONE) tell_access(t, entry_at(w, p->before));
   if (p->after != NONE) tell_access(t, entry_at(w, p->after));
 
@@ -544,6 +560,7 @@ static uint64_t end_of_pause(const watch_t *w, uint32_t change) {
 }
 
 static bool idle_between(const watch_t *w, uint32_t thread, uint64_t from, uint64_t to) {
+  if (w->entry_count > MOST_ENTRIES && entry_at(w, first_entry(w))->order > from) return false;  // that is forgotten already
   for (uint64_t i = entry_after(w, from); i < w->entry_count && entry_at(w, i)->order < to; i++)
     if (entry_at(w, i)->thread == thread) return false;
   return true;
@@ -709,12 +726,180 @@ static void read_scripts(box_t *b, const departures_t *departures, watch_t *w, c
   }
 }
 
+// Threads of Python change places wherever the interpreter hands on its global lock, which no departure tells. So the
+// story also shows the lines that ran near the departures, near the places where a thread goes another way than in a
+// run that passes, and at the end.
+typedef struct {
+  bool shown;
+  bool is_last;            // the program ends there, or its thread waits there for ever
+  uint64_t expected;       // the line of the passing run with which this thread goes on there, plus one; 0 if it is the same
+} row_t;
+
+enum { MOST_ROWS = 48, SMALL_GAP = 2, MOST_SCRIPTS = 16, LONGEST_SOURCE = 200 };
+
+static bool same_line(const python_trace_t *p, const python_line_t *a, const python_trace_t *q, const python_line_t *b) {
+  const python_code_t *x = &p->codes[a->code], *y = &q->codes[b->code];
+  return a->line == b->line && !strcmp(x->function, y->function) && !strcmp(x->file, y->file);
+}
+
+static uint64_t next_line_of(const python_trace_t *p, uint32_t thread, uint64_t from) {
+  while (from < p->line_count && python_line_at(p, from)->thread != thread) from++;
+  return from;
+}
+
+// Marks for every thread the last line that it has in common with the run that passes.
+static void compare_lines(const telling_t *t, const watch_t *passing, const names_t *passing_names, row_t *rows) {
+  const python_trace_t *here = &t->w->python, *there = &passing->python;
+  if (!there->runners || here->line_count > MOST_PYTHON_LINES || there->line_count > MOST_PYTHON_LINES) return;
+  struct { uint64_t next, last; uint32_t thread; bool begun, over; } *at = calloc(t->n->thread_count + 1, sizeof *at);
+  if (!at) abort();
+  for (uint64_t i = 0; i < here->line_count; i++) {
+    const python_line_t *line = python_line_at(here, i);
+    uint32_t self = line->thread;
+    if (at[self].over) continue;
+    if (!at[self].begun) at[self].thread = index_of(passing_names, t->n->threads[self].name);
+    uint64_t next = at[self].thread == NOBODY ? there->line_count : next_line_of(there, at[self].thread, at[self].next);
+    if (next < there->line_count && same_line(here, line, there, python_line_at(there, next))) {
+      at[self].begun = true;
+      at[self].last = i;
+      at[self].next = next + 1;
+      continue;
+    }
+    at[self].over = true;
+    if (at[self].begun && next < there->line_count) rows[at[self].last].expected = next + 1;
+  }
+  free(at);
+}
+
+static void find_last_lines(const telling_t *t, row_t *rows) {
+  const python_trace_t *p = &t->w->python;
+  uint64_t first = python_first_line(p);
+  bool *seen = calloc(t->n->thread_count + 1, sizeof *seen);
+  if (!seen) abort();
+  for (uint64_t i = p->line_count; i-- > first;) {
+    uint32_t thread = python_line_at(p, i)->thread;
+    rows[i - first].is_last = i + 1 == p->line_count || (t->w->hangs && t->story->actors[thread].alive && !seen[thread]);
+    seen[thread] = true;
+  }
+  free(seen);
+}
+
+static uint64_t line_after(const python_trace_t *p, uint64_t order) {
+  uint64_t low = python_first_line(p), high = p->line_count;
+  while (low < high) {
+    uint64_t mid = (low + high) / 2;
+    if (python_line_at(p, mid)->order < order) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+static void show_near(const python_trace_t *p, row_t *rows, uint64_t line, uint64_t reach) {
+  if (line >= p->line_count) return;
+  uint64_t first = python_first_line(p);
+  for (uint64_t i = line > first + reach ? line - reach : first; i < p->line_count && i <= line + reach; i++) rows[i - first].shown = true;
+}
+
+// Shows as much around the interesting places as there is room for.
+static void choose_lines(const telling_t *t, const departures_t *departures, row_t *rows) {
+  const watch_t *w = t->w;
+  const python_trace_t *p = &w->python;
+  uint64_t first = python_first_line(p), count = p->line_count - first;
+  for (uint64_t reach = MOST_ROWS + 1, shown = UINT64_MAX; shown > MOST_ROWS && reach-- > 0;) {
+    for (uint64_t i = 0; i < count; i++) rows[i].shown = false;
+    for (uint32_t i = 0; i < w->change_count; i++) {
+      if (!is_departure(departures, &w->changes[i])) continue;
+      uint64_t end = end_of_pause(w, i);
+      show_near(p, rows, line_after(p, w->changes[i].order), reach);
+      if (end != NONE) show_near(p, rows, line_after(p, end), reach);
+    }
+    for (uint64_t i = 0; i < count; i++)
+      if (rows[i].expected || rows[i].is_last) show_near(p, rows, first + i, reach);
+    shown = 0;
+    for (uint64_t i = 0; i < count; i++) shown += rows[i].shown;
+  }
+}
+
+static script_t script_of(const python_trace_t *p, const python_line_t *line) {
+  const python_code_t *c = &p->codes[line->code];
+  return (script_t){.file = copy_text(c->file), .function = copy_text(c->function), .line = line->line};
+}
+
+// Null if the text has no such line, or nothing is there.
+static char *source_line(const text_t *text, int number) {
+  const char *from = text->data, *end = text->data + text->len;
+  for (; from && number > 1; number--) from = memchr(from, '\n', (size_t)(end - from)), from = from ? from + 1 : NULL;
+  while (from && from < end && (*from == ' ' || *from == '\t')) from++;
+  size_t length = 0;
+  while (from && from + length < end && from[length] != '\n' && from[length] != '\r' && length < LONGEST_SOURCE) length++;
+  while (length && length == LONGEST_SOURCE && (from[length] & 0xc0) == 0x80) length--;  // no half characters
+  if (!length) return NULL;
+  char *line = strndup(from, length);
+  if (!line) abort();
+  for (char *c = line; *c; c++)
+    if ((unsigned char)*c < 0x20 || *c == 0x7f) *c = ' ';
+  return line;
+}
+
+typedef struct {
+  struct { char *path; text_t text; } list[MOST_SCRIPTS];
+  uint32_t count;
+} scripts_t;
+
+static char *find_source(scripts_t *s, box_t *b, const script_t *script) {
+  uint32_t i = 0;
+  while (i < s->count && strcmp(s->list[i].path, script->file)) i++;
+  if (i == MOST_SCRIPTS) return NULL;
+  if (i == s->count) s->list[s->count++].text = *script->file == '/' ? fetch_file(b, script->file) : (text_t){0}, s->list[i].path = copy_text(script->file);
+  return s->list[i].text.data ? source_line(&s->list[i].text, script->line) : NULL;
+}
+
+// A line begins before everything else that has its number.
+static step_t *tell_line(telling_t *t, uint64_t order, step_t step) {
+  const story_t *s = t->story;
+  uint32_t at = s->step_count;
+  while (at && (t->orders[at - 1] > order || (t->orders[at - 1] == order && s->steps[at - 1].kind != STEP_LINE && s->steps[at - 1].kind != STEP_LINES_SKIPPED))) at--;
+  return insert_step(t, at, order, step);
+}
+
+static void tell_lines(telling_t *t, box_t *b, const departures_t *departures, const watch_t *passing, const names_t *passing_names) {
+  const python_trace_t *p = &t->w->python;
+  uint64_t first = python_first_line(p), count = p->line_count - first;
+  scripts_t scripts = {0};
+  row_t *rows = calloc(count + 1, sizeof *rows);
+  if (!rows) abort();
+  compare_lines(t, passing, passing_names, rows);
+  find_last_lines(t, rows);
+  choose_lines(t, departures, rows);
+  uint64_t at = 0;
+  while (at < count && !rows[at].shown) at++;
+  for (uint64_t gap = 0; at < count; at++) {
+    const python_line_t *line = python_line_at(p, first + at);
+    if (!rows[at].shown) {
+      gap++;
+      continue;
+    }
+    if (gap > SMALL_GAP) tell_line(t, line->order, (step_t){.kind = STEP_LINES_SKIPPED, .thread = line->thread, .skipped = (uint32_t)gap});
+    for (uint64_t i = gap > SMALL_GAP ? at : at - gap; i <= at; i++) {
+      line = python_line_at(p, first + i);
+      step_t step = {.kind = STEP_LINE, .thread = line->thread, .script = script_of(p, line)};
+      if (rows[i].expected) step.goes_on = script_of(&passing->python, python_line_at(&passing->python, rows[i].expected - 1));
+      step.source = find_source(&scripts, b, &step.script);
+      tell_line(t, line->order, step);
+    }
+    gap = 0;
+  }
+  for (uint32_t i = 0; i < scripts.count; i++) free(scripts.list[i].path), free(scripts.list[i].text.data);
+  free(rows);
+}
+
 // Runs the schedule under observation. A run that hangs goes on for long, and most of that shows nothing new:
 // after the last departure it is watched for twice as long as the program usually takes.
 static outcome_t watch_failure(box_t *b, const departures_t *departures, uint64_t usual, watch_t *w) {
   enum { MORE = 32000000 };
   outcome_t outcome = box_run(b, &(plan_t){.list = departures->list, .count = departures->count});
   w->hangs = outcome.reason != STOP_EXIT;
+  w->last_departure = b->m->schedule.departed_at;
   if (outcome.reason == STOP_LIMIT || outcome.reason == STOP_LATE) {
     uint64_t enough = usual ? b->m->schedule.departed_at - b->start_count + 2 * usual + MORE : outcome.instructions / 8 + MORE;
     if (enough < b->instruction_limit) b->instruction_limit = enough;
@@ -749,14 +934,17 @@ story_t *explain(box_t *b, const departures_t *departures) {
   story->culprit = story->outcome.reason == STOP_EXIT ? find_culprit(&n, story->outcome.exit_code) : NOBODY;
   story->origin = find_origin(&n, &passing_names);
   introduce(story, b->m, &n, &w, &passing_names, &passing);
-  telling_t telling = {.w = &w, .n = &n, .story = story};
+  telling_t telling = {.w = &w, .n = &n, .story = story, .in_lines = w.python.line_count};
   bool differs = passes && (tell_difference(&telling, &passing, &passing_names, story->origin) ||
                             tell_difference(&telling, &passing, &passing_names, story->culprit));
   tell_departures(&telling, departures, differs);
   tell_fault(&telling, story->origin);
   tell_fault(&telling, story->culprit);
   story->scripted = python_present(&files);
-  if (story->scripted) read_scripts(b, departures, &w, &telling);
+  if (story->scripted) {
+    read_scripts(b, departures, &w, &telling);
+    tell_lines(&telling, b, departures, &passing, &passing_names);
+  }
 
   free(telling.orders), free(also.entries);
   watch_free(&w), watch_free(&passing);
@@ -767,7 +955,8 @@ story_t *explain(box_t *b, const departures_t *departures) {
 
 void story_free(story_t *s) {
   for (uint32_t i = 0; i < s->step_count; i++)
-    free_trace(&s->steps[i].stack), free_trace(&s->steps[i].writer_stack), free_trace(&s->steps[i].expected_block.made_at), free_script(&s->steps[i].script);
+    free_trace(&s->steps[i].stack), free_trace(&s->steps[i].writer_stack), free_trace(&s->steps[i].expected_block.made_at), free_script(&s->steps[i].script),
+        free_script(&s->steps[i].goes_on), free(s->steps[i].source);
   for (uint32_t i = 0; i < s->actor_count; i++) free_trace(&s->actors[i].stack), free_script(&s->actors[i].script);
   for (uint32_t i = 0; i < s->piece_count; i++) free_trace(&s->pieces[i].made_at), free_trace(&s->pieces[i].freed_at);
   free(s->steps), free(s->actors), free(s->output.data), free(s);

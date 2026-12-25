@@ -9,7 +9,7 @@
 #include "names.h"
 #include "python.h"
 
-enum step_kind { STEP_ACCESS, STEP_SYSCALL, STEP_STOP, STEP_GO, STEP_SKIPPED };
+enum step_kind { STEP_ACCESS, STEP_SYSCALL, STEP_STOP, STEP_GO, STEP_SKIPPED, STEP_LINE, STEP_LINES_SKIPPED };
 
 // A block of heap memory.
 typedef struct {
@@ -27,7 +27,7 @@ typedef struct {
   uint32_t ran[4];         // STEP_GO: the threads that ran meanwhile, in the order in which they began
   uint32_t ran_count;      // may be more than there is room for
   bool says_who_ran;       // STEP_GO: the steps before it do not show that
-  uint32_t skipped;        // STEP_SKIPPED: how many accesses are not shown
+  uint32_t skipped;        // STEP_SKIPPED: how many accesses are not shown; STEP_LINES_SKIPPED: how many lines
   char call[160];          // STEP_SYSCALL: name, arguments and result
   enum access_kind access;
   uint8_t size;
@@ -44,7 +44,9 @@ typedef struct {
   uint64_t expected_offset;
   trace_t writer_stack;    // who had written that; empty if it is not known
   uint32_t writer;         // NOBODY if this thread does not exist here
-  script_t script;         // where the thread stood in its Python code
+  script_t script;         // where the thread stood in its Python code; STEP_LINE: what it begins to execute
+  char *source;            // STEP_LINE: the text of the line, null if it is not known
+  script_t goes_on;        // STEP_LINE: where this thread goes on in a run that passes, if that is somewhere else
 } step_t;
 
 typedef struct {

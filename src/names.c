@@ -3,8 +3,9 @@
 #include <stdio.h>
 
 // Lets the agent of the guest send a file, starting from the snapshot.
-static void fetch_file(box_t *b, const char *path, text_t *out) {
+text_t fetch_file(box_t *b, const char *path) {
   machine_t *m = b->m;
+  text_t file = {0};
   machine_restore(m, b->start);
   schedule_follow(&m->schedule, &(plan_t){0});
   m->cpu.x[11] = 1;  // the answer to its question what to do
@@ -12,9 +13,10 @@ static void fetch_file(box_t *b, const char *path, text_t *out) {
   m->input_len = strlen(path);
   m->deadline = NEVER;
   if (machine_run(m, m->cpu.icount + b->instruction_limit) == STOP_EXIT && m->exit_code == 0)
-    text_append(out, m->text[TEXT_FILE].data, m->text[TEXT_FILE].len);
+    text_append(&file, m->text[TEXT_FILE].data, m->text[TEXT_FILE].len);
   m->input = NULL;
   m->input_len = 0;
+  return file;
 }
 
 // Go can be installed anywhere, but every Go program contains runtime.main, which is in a file of its library.
@@ -43,7 +45,7 @@ void files_read(files_t *f, box_t *b) {
     for (uint32_t k = 0; k < mapping_count; k++) used |= m->mappings[k].path == i && m->mappings[k].code;
     if (!used || file->read) continue;
     file->read = true;
-    fetch_file(b, file->path, &file->bytes);
+    file->bytes = fetch_file(b, file->path);
     file->symbols = symbols_open(file->bytes.data, file->bytes.len);
     if (file->symbols) file->go_library = find_go_library(file->symbols);
   }

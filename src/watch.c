@@ -25,7 +25,8 @@ static void note_departure(watch_t *w, const schedule_t *s) {
 }
 
 static bool is_full(watch_t *w) {
-  w->full |= w->hangs && (w->entry_count - w->entries_then > MOST_ENTRIES / 4 * 3 || w->system_count - w->systems_then > MOST_SYSTEMS / 4 * 3);
+  bool goes_on_for_ever = w->hangs && w->departed_at == w->last_departure;
+  w->full |= goes_on_for_ever && (w->entry_count - w->entries_then > MOST_ENTRIES / 4 * 3 || w->system_count - w->systems_then > MOST_SYSTEMS / 4 * 3);
   return w->full;
 }
 
@@ -76,6 +77,7 @@ static void watch_access(observer_t *o, machine_t *m, const access_t *a) {
   watch_t *w = (watch_t *)o;
   uint32_t thread = shared_thread(&w->shared, m);
   if (thread == NOBODY || (a->by_kernel && !w->threads[thread].moves_data)) return;
+  if (w->second && !w->moments && !a->by_kernel && a->kind == ACCESS_WRITE) python_stored(&w->python, m, w->files, thread, a, w->order);
   uint32_t granule = shared_granule(&w->shared, m, a->va);
   if (granule == NOBODY) return;
   if (!w->second) {
@@ -172,6 +174,7 @@ static void watch_event(observer_t *o, machine_t *m, const uint64_t *arg) {
   memset(t->outer_seen, 0, sizeof t->outer_seen);
   t->stack_low = t->stack_high = 0;
   heap_forget_all(&w->heap, who->process);
+  python_forget(&w->python, (uint32_t)(who - m->schedule.threads));
 }
 
 static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
@@ -301,6 +304,7 @@ void watch_free(watch_t *w) {
   free_threads(w);
   free(w->entries), free(w->changes), free(w->systems), free(w->executed.entries);
   free(w->functions.entries), heap_free(&w->heap);
+  python_trace_free(&w->python);
   shared_free(&w->shared);
 }
 
@@ -330,6 +334,7 @@ outcome_t watch(box_t *b, const departures_t *d, watch_t *w) {
   heap_init(&w->heap);
   observe(b, d, w, false);
   files_read(w->files, b);
+  python_trace_begin(&w->python, w->files);
   return observe(b, d, w, true);
 }
 

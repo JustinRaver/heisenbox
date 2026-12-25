@@ -452,14 +452,22 @@ def python_lines(box):
     def line(number, function='Pool.take'):
         return ('/app/pool.py', number, function)
 
+    source = {26: 'before = self.balance  # µ', 27: 'self.balance = before - amount', 38: 'start()', 40: 'print(pool.balance)'}
+    root = box.folder / 'python'
+    (root / 'app').mkdir(parents=True)
+    (box.folder / 'snake').rename(root / 'snake')
+    (root / 'app/pool.py').write_text(''.join(f'\t  {source.get(number, "")}\r\n' for number in range(1, 41)))
+
     for version, main in (('3.13', 'vérifier'), ('3.14', 'vérλ')):
-        result = box.call('test', '--json', '--save', f'{version}.world', './snake', version)
+        result = box.call('test', '--json', '--save', f'{version}.world', '--root', 'python', '/snake', version)
         equal((result.returncode, result.stderr), (1, ''))
         failure = json.loads(result.stdout)['failure']
         accesses = [(s['thread'], s['access'], s['script']['line']) for s in failure['steps'] if s['step'] == 'access']
         equal(accesses, [(2, 'read', 26), (3, 'read', 26), (3, 'write', 27), (2, 'write', 27)] + ([(1, 'read', 40)] if version == '3.13' else []))
         equal(scripts(s for s in failure['steps'] if s['step'] == 'stop'), [line(27)])
         equal(scripts(s for s in failure['steps'] if s['step'] == 'continue'), [None])
+        lines = [(s['thread'], s['script']['line'], s['source']) for s in failure['steps'] if s['step'] == 'line']
+        equal(lines, [(thread, number, source[number]) for thread, number in ((1, 38), (2, 26), (2, 27), (3, 26), (3, 27), (1, 40))])
         shown = box.call('replay', f'{version}.world').stdout
         for text in ('pool.py:26 Pool.take', 'pool.py:27 Pool.take', f'pool.py:40 {main}'):
             assert text in shown, f'{text!r} is missing in\n{shown}'
@@ -470,12 +478,33 @@ def python_lines(box):
 
 
 @test
+def many_python_lines(box):
+    result = box.call('test', '--json', '--save', 'long.world', './snake', '3.13', 'long')
+    equal((result.returncode, result.stderr), (1, ''))
+    steps = json.loads(result.stdout)['failure']['steps']
+    lines = [(s['thread'], s['script']['line'], s['source']) for s in steps if s['step'] == 'line']
+    # Two threads with four lines, the last line of the main thread, and some of its 201 lines before.
+    others = [(2, 26, None), (2, 27, None), (3, 26, None), (3, 27, None), (3, 38, None), (2, 38, None), (1, 40, None)]
+    equal([line for line in lines if line in others], others)
+    before = [line for line in lines if line not in others]
+    skipped = [s['count'] for s in steps if s['step'] == 'skipped-lines']
+    assert len(lines) <= 48 and set(before) <= {(1, 26, None), (1, 27, None)}, lines
+    equal(skipped, [])
+    expected = {'file': '/app/pool.py', 'line': 40, 'function': 'Pool.take'}
+    equal([(s['thread'], s['script']['line'], s['passing_run_goes_on']) for s in steps if 'passing_run_goes_on' in s], [(3, 27, expected)])
+    assert '\n        a run that passes goes on with pool.py:40 here\n' in box.call('replay', 'long.world').stdout
+
+
+@test
 def python_memory_that_makes_no_sense(box):
     for damage in ('cycle', 'pointer', 'frames', 'code', 'text', 'table', 'offsets', 'version', 'threaded'):
         result = box.call('test', '--json', './snake', '3.14', damage)
         equal((damage, result.returncode, result.stderr), (damage, 1, ''))
         failure = json.loads(result.stdout)['failure']
-        equal((damage, {item['script'] for item in failure['steps'] + failure['threads']}), (damage, {None}))
+        traced = [step['script'] for step in failure['steps'] if step['step'] == 'line']
+        assert all(s['file'] == '/app/pool.py' and s['line'] in (26, 27, 38, 40) for s in traced), (damage, traced)
+        others = [item['script'] for item in failure['steps'] + failure['threads'] if item.get('step') != 'line']
+        equal((damage, others), (damage, [None] * len(others)))
 
 
 @test
