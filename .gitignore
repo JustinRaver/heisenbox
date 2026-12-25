@@ -1,0 +1,4 @@
+/build/
+/heisenbox
+*.world
+.DS_Store
