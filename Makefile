@@ -21,6 +21,7 @@ test: heisenbox $(TESTS)
 	build/isa_test tests/isa/riscv-tests.tar
 	build/softfp_test
 	build/symbols_test tests/data
+	python3 tests/box_test.py --state build/states.txt
 
 clean:
 	rm -rf build heisenbox

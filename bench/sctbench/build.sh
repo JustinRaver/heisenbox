@@ -2,12 +2,12 @@
 # Usage: bench/sctbench/build.sh OUT
 # Builds the SCTBench programs as static riscv64 Linux executables into OUT/<suite>/<name>/.
 # SCTBENCH_SRC=<existing clone> skips the download. JOBS limits the processors used (default 6).
-# The compiler image is made with: docker build -t rv-toolchain guest
+# The compiler image is made with: docker build -t heisenbox-toolchain guest
 set -euo pipefail
 
 COMMIT=d59ab26ddaedcd575ffb6a1f5e9711f7d6d2d9f2
 URL=https://github.com/mc-imperial/sctbench
-IMAGE=rv-toolchain
+IMAGE=heisenbox-toolchain
 
 [ $# -eq 1 ] || { echo "usage: $0 OUT" >&2; exit 2; }
 recipe=$(cd "$(dirname "$0")" && pwd)

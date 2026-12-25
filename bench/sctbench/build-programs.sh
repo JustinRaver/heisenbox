@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs inside the rv-toolchain container: reads the SCTBench source tar on stdin, writes to /out.
+# Runs inside the heisenbox-toolchain container: reads the SCTBench source tar on stdin, writes to /out.
 # The work directory is fixed so that the paths in the debug information do not vary.
 set -euo pipefail
 shopt -s extglob

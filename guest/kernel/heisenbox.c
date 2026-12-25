@@ -84,17 +84,20 @@ void heisenbox_exit(struct task_struct *p, long code)
 	tell(EVENT_EXIT, p, code, p->flags & PF_KTHREAD ? 0 : KSTK_EIP(p), 0, 0);
 }
 
-/* Reports programs and libraries as they are mapped, so that addresses can be named. */
+/*
+ * Reports programs, libraries and shared files as they are mapped, so that addresses can be
+ * named. The lowest bit of the offset tells whether there is code.
+ */
 void heisenbox_mmap(struct vm_area_struct *vma)
 {
 	char *path;
 
-	if (!present || !vma->vm_file || !(vma->vm_flags & VM_EXEC))
+	if (!present || !vma->vm_file || !(vma->vm_flags & (VM_EXEC | VM_SHARED)))
 		return;
 	path = file_path(vma->vm_file, path_buffer, sizeof(path_buffer));
 	if (!IS_ERR(path))
 		tell(EVENT_MMAP, current, vma->vm_start, vma->vm_end,
-		     (u64)vma->vm_pgoff << PAGE_SHIFT, __pa(path));
+		     (u64)vma->vm_pgoff << PAGE_SHIFT | !!(vma->vm_flags & VM_EXEC), __pa(path));
 }
 
 static int device_open(struct inode *inode, struct file *file)

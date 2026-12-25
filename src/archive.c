@@ -7,8 +7,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "map.h"
-
 bool read_whole_file(const char *path, text_t *out) {
   char part[1 << 16];
   FILE *f = fopen(path, "rb");
@@ -19,15 +17,29 @@ bool read_whole_file(const char *path, text_t *out) {
   return ok;
 }
 
+static char *copy_text(const char *from, size_t most) {
+  size_t len = strnlen(from, most);
+  char *s = malloc(len + 1);
+  if (!s) abort();
+  memcpy(s, from, len);
+  s[len] = 0;
+  return s;
+}
+
 // ---- writing cpio ----
 
 static void pad(archive_t *a) {
   while (a->bytes.len % 4) text_append(&a->bytes, "", 1);
 }
 
-void archive_add(archive_t *a, const char *path, file_info_t info, const void *data, size_t size) {
+static uint64_t path_hash(const char *path, size_t len) {
+  uint64_t h = 1;
+  for (size_t i = 0; i < len; i++) h = mix(h, (uint8_t)path[i]);
+  return h;
+}
+
+static void add_entry(archive_t *a, const char *path, file_info_t info, const void *data, size_t size) {
   char header[111];
-  while (*path == '/') path++;
   snprintf(header, sizeof header, "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x", ++a->entries, info.mode,
            info.uid, info.gid, 1, 0, (unsigned)size, 0, 0, info.major, info.minor, (unsigned)strlen(path) + 1, 0);
   text_append(&a->bytes, header, 110);
@@ -37,7 +49,34 @@ void archive_add(archive_t *a, const char *path, file_info_t info, const void *d
   pad(a);
 }
 
-void archive_finish(archive_t *a) { archive_add(a, "TRAILER!!!", (file_info_t){0}, NULL, 0); }
+static void add_missing_parents(archive_t *a, const char *path) {
+  for (const char *slash = strchr(path, '/'); slash; slash = strchr(slash + 1, '/')) {
+    uint32_t *known = map_put(&a->directories, path_hash(path, (size_t)(slash - path)));
+    if (*known) continue;
+    *known = 1;
+    char *parent = copy_text(path, (size_t)(slash - path));
+    add_entry(a, parent, (file_info_t){.mode = S_IFDIR | 0755}, NULL, 0);
+    free(parent);
+  }
+}
+
+static const char *inner_path(const char *path) {
+  while (*path == '/' || (path[0] == '.' && path[1] == '/')) path += *path == '/' ? 1 : 2;
+  return path;
+}
+
+void archive_add(archive_t *a, const char *path, file_info_t info, const void *data, size_t size) {
+  path = inner_path(path);
+  add_missing_parents(a, path);
+  if (S_ISDIR(info.mode)) *map_put(&a->directories, path_hash(path, strlen(path))) = 1;
+  add_entry(a, path, info, data, size);
+}
+
+void archive_finish(archive_t *a) {
+  add_entry(a, "TRAILER!!!", (file_info_t){0}, NULL, 0);
+  free(a->directories.entries);
+  a->directories = (map_t){0};
+}
 
 // ---- reading tar ----
 
@@ -52,15 +91,6 @@ static uint64_t tar_number(const char *field, size_t len) {
   for (size_t i = 0; i < len && field[i]; i++)
     if (field[i] >= '0' && field[i] <= '7') v = v * 8 + (uint64_t)(field[i] - '0');
   return v;
-}
-
-static char *copy_text(const char *from, size_t most) {
-  size_t len = strnlen(from, most);
-  char *s = malloc(len + 1);
-  if (!s) abort();
-  memcpy(s, from, len);
-  s[len] = 0;
-  return s;
 }
 
 // Records of a "pax" header look like "27 path=some/very/long/name\n".
@@ -79,11 +109,9 @@ static void read_pax(const char *data, size_t size, char **path, char **link, ui
   }
 }
 
-static uint64_t path_hash(const char *path) {
-  uint64_t h = 1;
-  while (*path == '/' || (path[0] == '.' && path[1] == '/')) path += *path == '/' ? 1 : 2;
-  for (; *path; path++) h = mix(h, (uint8_t)*path);
-  return h;
+static uint64_t link_hash(const char *path) {
+  path = inner_path(path);
+  return path_hash(path, strlen(path));
 }
 
 bool archive_add_tar(archive_t *a, const char *data, size_t size) {
@@ -138,7 +166,7 @@ bool archive_add_tar(archive_t *a, const char *data, size_t size) {
       const char *name = path;
       while (name[0] == '.' && name[1] == '/') name += 2;
       if (type == '1') {  // a hard link becomes a copy
-        uint32_t *block = map_get(&files, path_hash(link));
+        uint32_t *block = map_get(&files, link_hash(link));
         if (block) {
           const char *original = data + (size_t)*block * BLOCK;
           info.mode |= S_IFREG;
@@ -146,7 +174,7 @@ bool archive_add_tar(archive_t *a, const char *data, size_t size) {
         }
       } else if (type == '0' || type == 0) {
         info.mode |= S_IFREG;
-        *map_put(&files, path_hash(name)) = (uint32_t)(at / BLOCK);
+        *map_put(&files, link_hash(name)) = (uint32_t)(at / BLOCK);
         archive_add(a, name, info, body, length);
       } else if (type == '2') {
         info.mode |= S_IFLNK;

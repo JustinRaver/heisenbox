@@ -340,7 +340,7 @@ static machine_t *start_box(const world_t *w, const text_t *guest, bool verbose)
   enum stop_reason reason = machine_run(m, 100000000000ull);
   if (reason != STOP_START) {
     const char *output = m->text[TEXT_OUTPUT].data, *console = m->text[TEXT_CONSOLE].data;
-    fprintf(stderr, "%s%s", console ? console : "", output ? output : "");
+    fprintf(stderr, "%s%s", console && reason != STOP_EXIT ? console : "", output ? output : "");
     fail(EXIT_BROKEN, reason == STOP_EXIT ? "the box could not be prepared" : "the guest system did not start");
   }
   return m;
@@ -378,6 +378,17 @@ static story_t *explain_world(const world_t *w, const text_t *guest, const optio
   b.points = w->points;
   schedule_use_points(&b.m->schedule, &b.points);
   return explain(&b, &w->departures);
+}
+
+// The agent reports this instead of an exit status if it could not start the program.
+enum { NOT_STARTED = 0x10000 };
+
+static void check_started(box_t *b, const outcome_t *o) {
+  if (o->reason != STOP_EXIT || !(o->exit_code & NOT_STARTED)) return;
+  progress("");
+  box_run(b, &(plan_t){0});
+  fprintf(stderr, "%s", b->m->text[TEXT_OUTPUT].data ? b->m->text[TEXT_OUTPUT].data : "heisenbox: the program could not be started\n");
+  exit(EXIT_USAGE);
 }
 
 // ---- commands ----
@@ -430,6 +441,7 @@ static int test(options_t *o) {
     progress("%llu schedules, %.0f s", (unsigned long long)s.done, now() - start);
   }
   double searched = now() - start;
+  if (found) check_started(&b, &failure.outcome);
 
   char path[4096];
   story_t *story = NULL;
@@ -504,6 +516,7 @@ static int run(options_t *o) {
   double before = now();
   outcome_t outcome = box_run(&b, &(plan_t){0});
   double took = now() - before;
+  check_started(&b, &outcome);
   char how[80];
   if (m->text[TEXT_OUTPUT].len) fwrite(m->text[TEXT_OUTPUT].data, 1, m->text[TEXT_OUTPUT].len, stdout);
   fflush(stdout);

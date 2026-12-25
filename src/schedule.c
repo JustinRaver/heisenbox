@@ -283,6 +283,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   uint32_t point = why == WHY_POINT ? s->point : 0, choice = dull;
   const departure_t *d = find_departure(s, last->name, why, point, count);
   if (!d) choice = follow_rule(s, runnable, n, why, gives_way, dull);
+  else if (why == WHY_POINT) choice = next_in_order(runnable, n, s->last);  // in case d->next cannot run
   for (uint32_t i = 0; d && i < n; i++)
     if (s->threads[runnable[i]].name == d->next) choice = runnable[i];
   s->path = mix(s->path, mix(departure_key(last->name, why, point, count), s->threads[choice].name));

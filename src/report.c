@@ -69,8 +69,9 @@ static void access_text(const step_t *s, char *out, size_t size) {
   char value[32], old[32];
   value_text(s->value, s->size, value, sizeof value);
   value_text(s->old, s->size, old, sizeof old);
-  if (s->access == ACCESS_READ || s->access == ACCESS_ATOMIC_READ) snprintf(out, size, "reads %s = %s", s->memory, value);
-  else snprintf(out, size, "writes %s = %s (was %s)", s->memory, value, old);
+  const char *late = s->after_free ? ", which is freed already" : "";
+  if (s->access == ACCESS_READ || s->access == ACCESS_ATOMIC_READ) snprintf(out, size, "reads %s = %s%s", s->memory, value, late);
+  else snprintf(out, size, "writes %s = %s (was %s)%s", s->memory, value, old, late);
 }
 
 static void delay_text(uint64_t ns, char *out, size_t size) {
@@ -204,6 +205,19 @@ static void print_steps(const story_t *s, FILE *out, int width, bool color) {
   }
 }
 
+static void print_pieces(const story_t *s, FILE *out) {
+  char place[256];
+  for (uint32_t i = 0; i < s->piece_count; i++) {
+    const piece_t *p = &s->pieces[i];
+    place_text(&p->made_at, place, sizeof place);
+    fprintf(out, "%s  block %c: %llu bytes, allocated by thread %u at %s\n", i ? "" : "\n", 'A' + (int)i, (unsigned long long)p->size,
+            s->actors[p->maker].number, place);
+    if (p->freer == NOBODY) continue;
+    place_text(&p->freed_at, place, sizeof place);
+    fprintf(out, "           freed by thread %u at %s\n", s->actors[p->freer].number, place);
+  }
+}
+
 static void print_stack(const trace_t *t, uint32_t from, FILE *out, const char *indent) {
   uint32_t most = t->count;
   while (most > t->own + 1 && !t->frame[most - 1].file) most--;  // the C library's way to main() helps nobody
@@ -245,6 +259,7 @@ static void print_end(const story_t *s, FILE *out, bool color) {
 
 void story_print(const story_t *s, FILE *out, int width, bool color) {
   print_steps(s, out, width, color);
+  print_pieces(s, out);
   if (s->step_count) fprintf(out, "\n");
   print_end(s, out, color);
   if (!s->output[0]) return;
@@ -324,8 +339,8 @@ void story_print_json(const story_t *s, FILE *out) {
     if (t->kind == STEP_ACCESS) {
       fprintf(out, ",\"access\":\"%s\",\"memory\":", accesses[t->access]);
       json_string(out, t->memory);
-      fprintf(out, ",\"address\":%llu,\"size\":%u,\"value\":%llu,\"old\":%llu", (unsigned long long)t->address, t->size,
-              (unsigned long long)t->value, (unsigned long long)t->old);
+      fprintf(out, ",\"address\":%llu,\"size\":%u,\"value\":%llu,\"old\":%llu,\"after_free\":%s", (unsigned long long)t->address, t->size,
+              (unsigned long long)t->value, (unsigned long long)t->old, t->after_free ? "true" : "false");
       if (t->differs) {
         fprintf(out, ",\"expected\":{\"value\":%llu,\"written_by\":%u,\"stack\":", (unsigned long long)t->expected,
                 t->writer == NOBODY ? 0 : s->actors[t->writer].number);
@@ -339,7 +354,16 @@ void story_print_json(const story_t *s, FILE *out) {
     }
     fprintf(out, "}");
   }
+  fprintf(out, "],\"blocks\":[");
+  for (uint32_t i = 0; i < s->piece_count; i++) {
+    const piece_t *p = &s->pieces[i];
+    fprintf(out, "%s{\"name\":\"%c\",\"size\":%llu,\"allocated_by\":%u,\"stack\":", i ? "," : "", 'A' + (int)i,
+            (unsigned long long)p->size, s->actors[p->maker].number);
+    json_stack(out, &p->made_at);
+    if (p->freer != NOBODY) fprintf(out, ",\"freed_by\":%u,\"freed_stack\":", s->actors[p->freer].number), json_stack(out, &p->freed_at);
+    fprintf(out, "}");
+  }
   fprintf(out, "],\"output\":");
   json_string(out, s->output);
-  fprintf(out, "}");
+  fprintf(out, ",\"state\":\"%016llx\"}", (unsigned long long)s->state);
 }

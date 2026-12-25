@@ -6,7 +6,7 @@
 
 enum { STREAM = 0x4801, START = 0x4802, EXIT = 0x4803 };
 enum { RUN_TEST = 0, SEND_FILE = 1 };
-enum { SETUP_FAILED = 0x10000 };
+enum { NOT_STARTED = 0x10000 };
 
 #define MOST 1024
 static char config[1 << 16], *arg[MOST + 1], *env[MOST + 1], *dir = "/", *setup, *user;
@@ -20,7 +20,7 @@ static void die(const char *what) {
   write(2, "heisenbox: ", 11);
   write(2, what, strlen(what));
   write(2, "\n", 1);
-  ioctl(box, EXIT, SETUP_FAILED);
+  ioctl(box, EXIT, NOT_STARTED);
   wait_forever();
 }
 

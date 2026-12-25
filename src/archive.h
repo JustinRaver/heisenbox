@@ -7,10 +7,12 @@
 #include <stdint.h>
 
 #include "machine.h"
+#include "map.h"
 
 typedef struct {
   text_t bytes;
   uint32_t entries;
+  map_t directories;  // by the hash of their path
 } archive_t;
 
 typedef struct {
@@ -19,6 +21,7 @@ typedef struct {
 } file_info_t;
 
 // Paths are those of the guest. A later entry replaces an earlier one with the same path.
+// Directories that a path needs are made if they are missing.
 void archive_add(archive_t *a, const char *path, file_info_t info, const void *data, size_t size);
 bool archive_add_tar(archive_t *a, const char *data, size_t size);
 bool archive_add_host_path(archive_t *a, const char *host, const char *guest);

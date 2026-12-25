@@ -1,0 +1,133 @@
+#include "names.h"
+
+#include <stdio.h>
+
+// Lets the agent of the guest send a file, starting from the snapshot.
+static void fetch_file(box_t *b, const char *path, text_t *out) {
+  machine_t *m = b->m;
+  machine_restore(m, b->start);
+  schedule_follow(&m->schedule, &(plan_t){0});
+  m->cpu.x[11] = 1;  // the answer to its question what to do
+  m->input = path;
+  m->input_len = strlen(path);
+  m->deadline = NEVER;
+  if (machine_run(m, m->cpu.icount + b->instruction_limit) == STOP_EXIT && m->exit_code == 0)
+    text_append(out, m->text[TEXT_FILE].data, m->text[TEXT_FILE].len);
+  m->input = NULL;
+  m->input_len = 0;
+}
+
+void files_read(files_t *f, box_t *b) {
+  machine_t *m = b->m;
+  uint32_t known = f->count, mapping_count = m->mapping_count;  // another run starts below
+  f->count = m->path_count;
+  f->list = realloc(f->list, f->count * sizeof *f->list + 1);
+  if (!f->list) abort();
+  for (uint32_t i = known; i < f->count; i++) f->list[i] = (file_t){.path = m->paths[i]};
+  for (uint32_t i = 0; i < f->count; i++) {
+    file_t *file = &f->list[i];
+    bool used = false;
+    for (uint32_t k = 0; k < mapping_count; k++) used |= m->mappings[k].path == i && m->mappings[k].code;
+    if (!used || file->read) continue;
+    file->read = true;
+    fetch_file(b, file->path, &file->bytes);
+    file->symbols = symbols_open(file->bytes.data, file->bytes.len);
+  }
+}
+
+void files_free(files_t *f) {
+  for (uint32_t i = 0; i < f->count; i++) {
+    if (f->list[i].symbols) symbols_close(f->list[i].symbols);
+    free(f->list[i].bytes.data);
+  }
+  free(f->list);
+}
+
+names_t names_of(const machine_t *m, const files_t *files) {
+  names_t n = {.files = files, .mapping_count = m->mapping_count, .thread_count = m->schedule.thread_count};
+  n.mappings = malloc(n.mapping_count * sizeof *n.mappings + 1);
+  n.threads = malloc(n.thread_count * sizeof *n.threads + 1);
+  if (!n.mappings || !n.threads) abort();
+  memcpy(n.mappings, m->mappings, n.mapping_count * sizeof *n.mappings);
+  memcpy(n.threads, m->schedule.threads, n.thread_count * sizeof *n.threads);
+  return n;
+}
+
+void names_free(names_t *n) { free(n->mappings), free(n->threads); }
+
+char *copy_text(const char *text) {
+  char *s = text ? strdup(text) : NULL;
+  if (text && !s) abort();
+  return s;
+}
+
+void free_frame(frame_t *f) { free(f->function), free(f->file), free(f->object); }
+
+void free_trace(trace_t *t) {
+  for (uint32_t i = 0; i < t->count; i++) free_frame(&t->frame[i]);
+}
+
+// A process that never called exec runs what its parent ran.
+static const mapping_t *find_mapping(const names_t *n, uint32_t thread, uint64_t pc) {
+  for (uint32_t at = thread; at != NOBODY; at = n->threads[at].parent) {
+    for (uint32_t i = n->mapping_count; i-- > 0;) {
+      const mapping_t *a = &n->mappings[i];
+      if (a->process != n->threads[at].process) continue;
+      if (a->path == NO_PATH) return NULL;
+      if (a->code && pc >= a->start && pc < a->end) return a;
+    }
+  }
+  return NULL;
+}
+
+frame_t name_code(const names_t *n, uint32_t thread, uint64_t pc) {
+  const mapping_t *a = find_mapping(n, thread, pc);
+  if (!a || a->path >= n->files->count) return (frame_t){.offset = pc};
+  const file_t *file = &n->files->list[a->path];
+  frame_t f = {.object = copy_text(file->path), .offset = pc - a->start + a->offset};
+  uint64_t address;
+  place_t place;
+  if (!file->symbols || !symbols_address(file->symbols, f.offset, &address)) return f;
+  if (!symbols_place(file->symbols, address, &place)) return f;
+  f.function = copy_text(place.function);
+  f.file = copy_text(place.file);
+  f.line = place.line;
+  return f;
+}
+
+bool has_source(const names_t *n, uint32_t thread, uint64_t pc) {
+  frame_t f = name_code(n, thread, pc);
+  bool known = f.file != NULL;
+  free_frame(&f);
+  return known;
+}
+
+trace_t name_stack(const names_t *n, uint32_t thread, uint64_t pc, const uint64_t *back, uint32_t depth) {
+  trace_t s = {0};
+  s.frame[s.count++] = name_code(n, thread, pc);
+  // A return address points behind the call. One byte before it is still the call.
+  for (uint32_t i = 0; i < depth && s.count < MAX_FRAMES; i++) s.frame[s.count++] = name_code(n, thread, back[i] - 1);
+  while (s.own < s.count && !s.frame[s.own].file) s.own++;
+  if (s.own == s.count)
+    for (s.own = 0; s.own < s.count - 1 && !s.frame[s.own].function;) s.own++;
+  return s;
+}
+
+bool name_variable(const names_t *n, uint32_t thread, uint64_t va, char *out, size_t size) {
+  // Data has the same distance to code in memory as in the file, so code tells where it is.
+  for (uint32_t at = thread; at != NOBODY; at = n->threads[at].parent) {
+    for (uint32_t i = n->mapping_count; i-- > 0;) {
+      const mapping_t *a = &n->mappings[i];
+      if (a->process != n->threads[at].process || !a->code || a->path >= n->files->count) continue;
+      const symbols_t *symbols = n->files->list[a->path].symbols;
+      const char *name;
+      uint64_t address, offset, length;
+      if (!symbols || !symbols_address(symbols, a->offset, &address)) continue;
+      if (!symbols_object(symbols, va - a->start + address, &name, &offset, &length)) continue;
+      if (offset) snprintf(out, size, "%s+%llu", name, (unsigned long long)offset);
+      else snprintf(out, size, "%s", name);
+      return true;
+    }
+  }
+  return false;
+}

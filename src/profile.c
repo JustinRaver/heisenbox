@@ -116,7 +116,7 @@ static void watch_syscall(observer_t *o, machine_t *m, uint64_t pc) {
 static void watch_call(observer_t *o, machine_t *m, uint64_t target, uint64_t back) {
   watch_t *w = (watch_t *)o;
   uint32_t thread = w->second ? shared_thread(&w->shared, m) : NOBODY, i = 0;
-  if (thread == NOBODY) return;
+  if (thread == NOBODY || back == target) return;
   w->outer[thread].depth += back ? 1 : -1;
   if (!back || w->outer[thread].depth != 2) return;
   while (i < w->outer[thread].count && w->outer[thread].target[i] != target) i++;

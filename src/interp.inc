@@ -182,6 +182,7 @@ BOTH(jal_far, uint64_t pc = PC(); X(op->rd) = pc + 2 * L; c->pc = pc + (uint64_t
 BOTH(jalr, uint64_t to = (X(op->rs1) + (uint64_t)(int64_t)op->imm) & ~1ull; bool returns = op->rd == 32 && op->rs1 == 1;
      X(op->rd) = PC() + 2 * L;
      if (op->rd == 1 || returns) TRACE_CALL(to, returns ? 0 : PC() + 2 * L);
+     else if (op->rd == 6) TRACE_CALL(to, to);  // on the way to a shared library
      if (likely(to - c->page_va < PAGE_SIZE)) {
        op = &c->page->ops[(to & (PAGE_SIZE - 1)) >> 1];
        if (unlikely(--n < 0)) GO(stop);

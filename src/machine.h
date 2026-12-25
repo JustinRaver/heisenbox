@@ -39,15 +39,17 @@ struct observer {
   void (*access)(observer_t *o, machine_t *m, const access_t *a);
   void (*syscall)(observer_t *o, machine_t *m, uint64_t pc);
   void (*resumed)(observer_t *o, machine_t *m);  // the kernel goes back to user code
-  void (*call)(observer_t *o, machine_t *m, uint64_t target, uint64_t back);  // back is 0 for a return
+  // back is 0 for a return, and the target itself if the last call goes on to there.
+  void (*call)(observer_t *o, machine_t *m, uint64_t target, uint64_t back);
   void (*choice)(observer_t *o, machine_t *m, const choice_t *choice);
 };
 
-// A file that some process executes code from.
+// A file in the memory of some process: with code, or shared with others.
 typedef struct {
   int32_t process;
   uint32_t path;          // index into paths; NO_PATH marks the moment of an exec
   uint64_t start, end, offset;
+  bool code;
 } mapping_t;
 #define NO_PATH UINT32_MAX
 

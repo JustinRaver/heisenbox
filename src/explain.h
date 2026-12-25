@@ -6,23 +6,7 @@
 #include <stdio.h>
 
 #include "box.h"
-#include "symbols.h"
-
-#define MAX_FRAMES 24
-
-typedef struct {
-  char *function;          // null if unknown
-  char *file;              // source file, null if unknown
-  int line;
-  char *object;            // the program or library, as the guest sees it
-  uint64_t offset;         // in that file
-} frame_t;
-
-typedef struct {
-  frame_t frame[MAX_FRAMES];  // innermost first
-  uint32_t count;
-  uint32_t own;            // the first one with source lines: most likely the user's own code
-} trace_t;
+#include "names.h"
 
 enum step_kind { STEP_ACCESS, STEP_SYSCALL, STEP_STOP, STEP_GO, STEP_SKIPPED };
 
@@ -37,6 +21,7 @@ typedef struct {
   uint8_t size;
   uint64_t address, value, old;
   char memory[96];         // name of the memory
+  bool after_free;         // the block was no longer the thread's to use
   trace_t stack;
   bool differs;            // a run that passes reads `expected` here, written by `writer`
   uint64_t expected;
@@ -51,16 +36,27 @@ typedef struct {
   bool alive;              // when the run was over
   bool in_system;          // it waited in the kernel then
   int signal;              // it was ended by this signal, 0 if not
-  trace_t stack;          // where it stood last
+  trace_t stack;           // where it stood last
 } actor_t;
+
+// A block of heap memory that is mentioned in some step. The first one is called A.
+typedef struct {
+  uint64_t size;
+  uint32_t maker, freer;   // threads; NOBODY if it was not freed
+  trace_t made_at, freed_at;
+} piece_t;
+#define MOST_PIECES 26
 
 typedef struct {
   outcome_t outcome;
+  uint64_t state;          // hash of the whole machine at the end
   actor_t *actors;
   uint32_t actor_count;
   uint32_t culprit;        // the thread that ended the program, NOBODY if it hangs
   step_t *steps;
   uint32_t step_count;
+  piece_t pieces[MOST_PIECES];
+  uint32_t piece_count;
   char *output;
 } story_t;
 

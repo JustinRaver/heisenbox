@@ -2,14 +2,28 @@
 #include "search.h"
 
 #define MOST_JOBS 4000
+#define MOST_NAMES 32
 
 typedef struct {
   const outcome_t *target;
   const departures_t *all;
-  enum { WHOLE, WITHOUT_PART, ONLY_ONE, ONLY_TWO, SINGLE_SWITCH } what;
+  enum { WHOLE, WITHOUT_PART, ONLY_ONE, ONLY_TWO, OTHER_WAY, SINGLE_SWITCH } what;
   uint64_t parts;
   const single_t *singles;
+  uint32_t name[MOST_NAMES], names;  // of the threads
 } attempt_t;
+
+// One departure leads to another thread, which may make one or two others superfluous.
+typedef struct {
+  uint32_t first, second;  // to leave out; the same if it is only one
+  uint32_t changed, next;
+} other_way_t;
+
+static other_way_t other_way(const attempt_t *a, uint64_t job) {
+  uint32_t n = a->all->count;
+  return (other_way_t){.first = (uint32_t)(job % n), .second = (uint32_t)(job / n % n), .changed = (uint32_t)(job / n / n % n),
+                       .next = a->name[job / n / n / n]};
+}
 
 static bool try_smaller(box_t *b, void *context, uint64_t job) {
   static departure_t *list;
@@ -32,6 +46,15 @@ static bool try_smaller(box_t *b, void *context, uint64_t job) {
     for (uint64_t row = n - 1; job >= row; row--) job -= row, first++;
     list[count++] = all[first];
     list[count++] = all[first + 1 + job];
+  } else if (a->what == OTHER_WAY) {
+    other_way_t o = other_way(a, job);
+    if (o.first > o.second || o.changed == o.first || o.changed == o.second || all[o.changed].next == o.next) return false;
+    for (uint32_t i = 0; i < n; i++) {
+      if (i == o.first || i == o.second) continue;
+      list[count] = all[i];
+      if (i == o.changed) list[count].next = o.next;
+      count++;
+    }
   }
   plan_t plan = a->what == SINGLE_SWITCH ? single_plan(a->singles[job]) : (plan_t){.list = list, .count = count};
   outcome_t outcome = box_run(b, &plan);
@@ -57,6 +80,25 @@ static void leave_out(box_t *b, const outcome_t *target, departures_t *d) {
     } else {
       a.parts *= 2;
     }
+  }
+}
+
+static void go_other_ways(box_t *b, const outcome_t *target, departures_t *d) {
+  attempt_t a = {.target = target, .all = d, .what = OTHER_WAY};
+  const schedule_t *s = &b->m->schedule;
+  outcome_t outcome;
+  free(box_record(b, &(plan_t){.list = d->list, .count = d->count}, &outcome).list);
+  for (uint32_t i = 0; i < s->thread_count && a.names < MOST_NAMES; i++)
+    if (!s->threads[i].system) a.name[a.names++] = s->threads[i].name;
+  while (d->count > 1) {
+    uint64_t jobs = (uint64_t)d->count * d->count * d->count * a.names;
+    uint64_t found = jobs <= MOST_JOBS ? box_run_jobs(b, jobs, try_smaller, &a) : jobs;
+    if (found == jobs) return;
+    other_way_t o = other_way(&a, found);
+    d->list[o.changed].next = o.next;
+    if (o.second != o.first) remove_range(d, o.second, o.second + 1);
+    remove_range(d, o.first, o.first + 1);
+    leave_out(b, target, d);
   }
 }
 
@@ -113,8 +155,15 @@ void shrink(const search_t *s, failure_t *failure) {
   if (!all.list) abort();
   if (d->count) memcpy(all.list, d->list, d->count * sizeof *d->list);
   leave_out(b, &failure->outcome, d);
+  go_other_ways(b, &failure->outcome, d);
   if (all.count) look_elsewhere(s, &failure->outcome, &all, d);
   shorten_delays(b, &failure->outcome, d);
+
+  // A departure may name a thread that cannot run then. Writes down what really happens.
+  outcome_t outcome;
+  departures_t real = box_record(b, &(plan_t){.list = d->list, .count = d->count}, &outcome);
+  free(d->list);
+  *d = real;
   free(all.list);
   b->m->schedule.coverage = coverage;
 }

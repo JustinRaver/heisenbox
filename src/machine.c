@@ -73,7 +73,7 @@ void machine_program_mapped(machine_t *m, const thread_t *t, uint64_t start, uin
   uint64_t room = PAGE_SIZE - (path & (PAGE_SIZE - 1));
   if (!t || !cpu_read_physical(&m->cpu, path, name, room)) return;
   name[room - 1] = 0;
-  add_mapping(m, (mapping_t){t->process, path_index(m, name), start, end, offset});
+  add_mapping(m, (mapping_t){t->process, path_index(m, name), start, end, offset & PAGE_MASK, offset & 1});
 }
 
 // ---- calls from the guest kernel ----
