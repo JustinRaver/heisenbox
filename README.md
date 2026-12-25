@@ -46,8 +46,6 @@ computer: the tests compare a hash of the whole memory between macOS and Linux, 
 
 The programs are not changed, and nothing in them tells heisenbox where to look.
 
-@@SOFTWARE@@
-
 SQLite's developers could [not reproduce the WAL-reset bug](https://www.sqlite.org/wal.html#walresetbug) without a
 special hook in the code; Phil Eaton later found
 [a way without one](https://theconsensus.dev/p/2026/08/23/another-look-at-sqlite-wal-reset.html). Here it takes a test in
@@ -130,12 +128,6 @@ tools and coding agents. `heisenbox --help` lists all options.
   every sentence is right.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains each part.
-
-## How well it searches
-
-@@SCTBENCH@@
-
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md) has all numbers, and how to repeat them.
 
 ## Limits
 
