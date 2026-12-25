@@ -381,6 +381,39 @@ def wrong_use(box):
 
 
 @test
+def waits_in_a_loop(box):
+    found = box.search('spin')
+    failure = found['failure']
+    equal((failure['outcome'], failure['hangs'], found['switches']), ('hangs: goes round in circles', True, 1))
+    equal([(s['thread'], s['access'], s['memory'], s['value']) for s in failure['steps'] if s['step'] == 'access'],
+          [(3, 'read', 'asked', 0), (2, 'write', 'asked', 1)])
+    equal(box.replay('spin')['failure']['outcome'], 'hangs: goes round in circles')
+
+
+@test
+def takes_long_to_fail(box):
+    found = box.search('report')
+    equal((found['failure']['outcome'], found['switches']), ('exit code 1', 1))
+
+
+@test
+def loops(box):
+    end = '''counts_in_memory counts_in_registers counts_in_floats asks_for_the_time reads_the_clock waits_for_an_alarm
+             waits_for_many_alarms waits_for_a_sleeper waits_for_a_timeout waits_for_glimpses waits_for_the_network
+             waits_for_a_process waits_for_a_signal waits_for_a_byte reads_a_file'''.split()
+    do_not = '''does_nothing follows_a_ring calls_functions waits_for_a_spinlock two_wait looks_under_a_lock
+                reads_an_empty_pipe polls_an_empty_pipe'''.split()
+
+    def run_loop(name):
+        result = box.call('run', './loops', name)
+        return name, result.returncode, result.stderr.split(',')[0]
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        equal(list(pool.map(run_loop, end + do_not)),
+              [(name, 0, 'heisenbox: exit code 0') for name in end] + [(name, 3, 'heisenbox: hangs: goes round in circles') for name in do_not])
+
+
+@test
 def python_lines(box):
     def scripts(items):
         return [s and (s['file'], s['line'], s['function']) for s in (item['script'] for item in items)]

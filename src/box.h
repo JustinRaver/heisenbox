@@ -26,6 +26,9 @@ typedef struct {
   uint64_t instruction_limit;
   uint64_t time_limit;    // on the machine's clock, in nanoseconds
   uint64_t rule_limit;    // after so many instructions the rule of a plan ends
+  uint64_t usual;         // instructions of the default order
+  uint64_t patience;      // instructions that another run may need beyond those
+  bool impatient;         // because the user wants it so
   int workers;
 } box_t;
 
@@ -46,8 +49,13 @@ outcome_t box_run(box_t *b, const plan_t *plan);
 
 // Sets the limits, now that it is known what the default order needs. A rule may slow a program
 // down as much as it likes, but then it ends, and the plain default order gets as much work and
-// time once more. Whatever does not finish then is not slow, it hangs.
+// time once more, and a lot of patience: a failure can cost far more than a success. Python takes
+// seven times as long if it has to print a traceback. What does not finish then hangs. Mostly a
+// proof ends such a run much earlier, see circle.h.
 void box_set_limits(box_t *b, uint64_t instructions, uint64_t time);
+
+// The program hangs, that is certain now. Less work is enough to see it again.
+void box_expect_hang(box_t *b);
 bool outcome_fails(const outcome_t *o);
 bool outcome_same(const outcome_t *a, const outcome_t *b);
 

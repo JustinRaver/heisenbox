@@ -95,6 +95,7 @@ H(page_end) {
 // The current instruction raised the exception in trap_cause and trap_value.
 H(trap) {
   c->pc = PC();
+  c->icount = RETIRED();
   TRACE_FAULT();
   cpu_take_trap(c, c->trap_cause, c->trap_value);
   n--;
@@ -390,6 +391,7 @@ H(ecall) {
   if (c->prv == PRV_U) {
     c->trap_cause = CAUSE_ECALL_U;
     c->trap_value = 0;
+    c->clocks_set |= syscall_sets_clocks(X(17), X(10));
 #if TRACED
     machine_user_syscall(c, PC());
 #endif
@@ -418,6 +420,7 @@ H(sret) {
   c->pc = c->sepc;
   if (TRACED && c->prv == PRV_U) machine_user_resumed(c);
   n--;
+  c->resumed_at = RETIRED();
   if (unlikely(c->sip & c->sie)) {
     c->icount = RETIRED();
     return;

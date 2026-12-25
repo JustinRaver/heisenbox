@@ -128,10 +128,26 @@ for comparison.
 ## What it means to hang
 
 If every thread waits and no timer is set, that is a deadlock, and there is nothing to argue about.
-But a program can also run on without an end, and a schedule with many switches can make a correct
-program slow. So a rule that makes switches ends after four times the work of a normal run, and
-then the plain default order gets the same amount of work once more, and some reserve. What does not
-come to an end even then does not suffer from the schedule. It hangs.
+
+A thread can also wait in a loop: it looks at a variable again and again, and nobody will ever change
+it. `src/circle.c` proves that. A run that takes unusually long is watched for a moment. If a thread
+comes back to a state in which its registers and its own memory have been before, and in between
+
+- nothing has changed that it shares with other threads,
+- nobody has read the clock,
+- the kernel was only asked for things that leave no trace, such as `sched_yield`,
+
+then it will do the same for ever. If that is true for every thread that can run, and no timer is set,
+the program hangs, in whatever order the threads run from there on. "Its own memory" is what no other
+running thread has touched while it was changed. The kernel gets another 20 ms to finish
+what it may still have to do for a thread that waits.
+
+Some loops cannot be recognized like that, for example one that counts its rounds. For those there is a
+limit. A schedule with many switches can make a correct program slow, so a rule that makes switches ends
+after four times the work of a normal run (and 0.4 billion instructions). Then the plain default order
+has eleven times the work of a normal run left, and two billion instructions: the way to a failure can
+be much longer than the way to success. Python needs seven times as long if it has to print a traceback.
+What has not come to an end by then hangs.
 
 ## The shortest schedule
 
@@ -144,8 +160,8 @@ that fails in the same way:
 3. It leads a departure to another thread, if that makes one or two others superfluous.
 4. It looks elsewhere: all single switches of the default order, then all pairs of the first list.
 
-This may cost as many instructions as the search did, and not more. The limit is counted in
-instructions and not in seconds, so the result is the same on every computer.
+This may cost as many instructions as the search did, or as 300 runs do if that is more. The limit
+is counted in instructions and not in seconds, so the result is the same on every computer.
 
 ## The story
 

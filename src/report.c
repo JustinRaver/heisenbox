@@ -26,6 +26,7 @@ const char *outcome_text(const outcome_t *o, char *buffer, size_t size) {
       break;
     case STOP_IDLE:
     case STOP_LATE: snprintf(buffer, size, "%s", everyone_waits(o) ? "hangs: every thread waits" : "hangs: not finished when its time was over"); break;
+    case STOP_CIRCLE: snprintf(buffer, size, "hangs: goes round in circles"); break;
     case STOP_LIMIT: snprintf(buffer, size, "hangs: still running after %.1f billion instructions", (double)o->instructions / 1e9); break;
     default: snprintf(buffer, size, "the guest system has stopped"); break;
   }
@@ -321,9 +322,10 @@ static void print_end(const story_t *s, FILE *out, bool color) {
   if (s->culprit != NOBODY) {
     print_failure(s, s->culprit, out, color);
   } else if (s->outcome.reason != STOP_EXIT) {
-    const char *state = s->outcome.reason == STOP_LIMIT ? "When it was stopped:"
-                        : everyone_waits(&s->outcome)   ? "Every thread waits:"
-                                                        : "When its time was over:";
+    const char *state = s->outcome.reason == STOP_CIRCLE  ? "Nothing changes any more, in whatever order they run:"
+                        : s->outcome.reason == STOP_LIMIT ? "When it was stopped:"
+                        : everyone_waits(&s->outcome)     ? "Every thread waits:"
+                                                          : "When its time was over:";
     fprintf(out, "  %s%s%s\n", red(color), state, plain(color));
     for (uint32_t number = 1; number <= s->actor_count; number++) {
       uint32_t i = actor_number(s, number);

@@ -16,6 +16,19 @@ static uint64_t take_order(watch_t *w, machine_t *m) {
   return order;
 }
 
+// To be called for every departure from the default order. The last one is what matters if the program hangs.
+static void note_departure(watch_t *w, const schedule_t *s) {
+  if (s->departed_at == w->departed_at) return;
+  w->departed_at = s->departed_at;
+  w->entries_then = w->entry_count;
+  w->systems_then = w->system_count;
+}
+
+static bool is_full(watch_t *w) {
+  w->full |= w->hangs && (w->entry_count - w->entries_then > MOST_ENTRIES / 4 * 3 || w->system_count - w->systems_then > MOST_SYSTEMS / 4 * 3);
+  return w->full;
+}
+
 static void is_at(tracked_t *t, const machine_t *m, uint64_t pc) {
   t->pc = pc;
   t->age = m->mapping_count;
@@ -45,7 +58,7 @@ static bool continues_last(watch_t *w, uint32_t thread, uint32_t granule, const 
 
 static void write_down(watch_t *w, machine_t *m, uint32_t thread, uint32_t granule, const access_t *a) {
   tracked_t *t = &w->threads[thread];
-  if (continues_last(w, thread, granule, a)) return;
+  if (is_full(w) || continues_last(w, thread, granule, a)) return;
   uint32_t block = block_at(w, m, thread, a->va);
   uint64_t key = mix(mix(m->schedule.threads[thread].name, t->pc), watch_place(w, block, a->va));
   entry_t *e = &w->entries[w->entry_count++ % MOST_ENTRIES];
@@ -110,7 +123,7 @@ static void watch_syscall(observer_t *o, machine_t *m, uint64_t pc) {
   t->in_system = true;
   t->moves_data = syscall_moves_data(m->cpu.x[17]);
   t->system = (uint16_t)m->cpu.x[17];
-  if (!w->second) return;
+  if (!w->second || is_full(w)) return;
   system_t *s = &w->systems[w->system_count % MOST_SYSTEMS];
   t->calling = ++w->system_count;
   *s = (system_t){.order = take_order(w, m), .pc = pc, .number = m->cpu.x[17], .thread = thread, .age = t->age};
@@ -169,7 +182,8 @@ static void watch_choice(observer_t *o, machine_t *m, const choice_t *choice) {
   cpu_read_physical(&m->cpu, s->threads[choice->to].comm, w->threads[choice->to].comm, 16);
   uint64_t calling = w->threads[choice->from].calling;
   if (choice->why == WHY_BLOCK && calling && calling + MOST_SYSTEMS > w->system_count) w->systems[(calling - 1) % MOST_SYSTEMS].waited = true;
-  if (choice->to == choice->from && choice->why != WHY_POINT) return;
+  note_departure(w, s);
+  if (is_full(w) || (choice->to == choice->from && choice->why != WHY_POINT)) return;
   if (w->change_count == w->change_cap) {
     w->change_cap = w->change_cap ? w->change_cap * 2 : 256;
     w->changes = realloc(w->changes, w->change_cap * sizeof *w->changes);
@@ -326,6 +340,8 @@ void watch_again(box_t *b, const departures_t *d, watch_t *w, moments_t *moments
   heap_init(&w->heap);
   w->executed = (map_t){0};
   w->order = w->entry_count = w->system_count = w->change_count = 0;
+  w->departed_at = w->entries_then = w->systems_then = 0;
+  w->full = false;
   w->moments = moments;
   observe(b, d, w, true);
   w->moments = NULL;

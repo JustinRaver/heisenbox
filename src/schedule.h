@@ -125,7 +125,7 @@ typedef struct {
   thread_t *threads;
   uint32_t thread_count, last;
   bool started, yielded, woke;
-  uint64_t begun_at, timers[TIMERS];
+  uint64_t begun_at, timers[TIMERS], last_alarm;
 } schedule_saved_t;
 
 typedef struct {
@@ -136,6 +136,7 @@ typedef struct {
   uint32_t runnable;      // how many could run then, itself included
   uint64_t last_choice;   // and when that was, on the machine's clock
   uint64_t timers[TIMERS];
+  uint64_t last_alarm;    // when all timers that were started so far have ended, on the machine's clock
   bool started;
   uint32_t older;         // threads that existed when the test began. The next one is its first.
   uint64_t begun_at;      // the instruction count at the first choice. From then on points count.
@@ -171,6 +172,7 @@ typedef struct {
   uint32_t log_count, log_cap;
   uint32_t switches, endings;
   uint64_t choices;
+  uint64_t departed_at;   // the instruction count at the last departure
   uint64_t path;          // hash of all choices so far
 } schedule_t;
 

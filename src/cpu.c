@@ -9,6 +9,7 @@
 #include "machine.h"
 #include "mmu.h"
 #include "softfp.h"
+#include "syscalls.h"
 
 enum { AMO_LR = 1, AMO_SC, AMO_SWAP, AMO_ADD, AMO_XOR, AMO_AND, AMO_OR, AMO_MIN, AMO_MAX, AMO_MINU, AMO_MAXU };
 
@@ -42,7 +43,8 @@ static enum csr_effect write_sstatus(cpu_t *c, uint64_t v) {
   return opens && (c->sip & c->sie) ? CSR_LOOK_AGAIN : CSR_DONE;
 }
 
-static bool counter_allowed(const cpu_t *c, uint32_t number) {
+static bool counter_allowed(cpu_t *c, uint32_t number) {
+  c->clock_reads += c->prv == PRV_U;
   return c->prv == PRV_S || (c->scounteren >> (number & 31) & 1);
 }
 
@@ -111,6 +113,7 @@ static enum csr_effect csr_write(cpu_t *c, uint32_t number, uint64_t v) {
 }
 
 void cpu_take_trap(cpu_t *c, uint64_t cause, uint64_t value) {
+  if (c->prv == PRV_U) c->stretches += c->icount != c->resumed_at;
   c->sepc = c->pc;
   c->scause = cause;
   c->stval = value;

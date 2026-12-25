@@ -709,14 +709,30 @@ static void read_scripts(box_t *b, const departures_t *departures, watch_t *w, c
   }
 }
 
+// Runs the schedule under observation. A run that hangs goes on for long, and most of that shows nothing new:
+// after the last departure it is watched for twice as long as the program usually takes.
+static outcome_t watch_failure(box_t *b, const departures_t *departures, uint64_t usual, watch_t *w) {
+  enum { MORE = 32000000 };
+  outcome_t outcome = box_run(b, &(plan_t){.list = departures->list, .count = departures->count});
+  w->hangs = outcome.reason != STOP_EXIT;
+  if (outcome.reason == STOP_LIMIT || outcome.reason == STOP_LATE) {
+    uint64_t enough = usual ? b->m->schedule.departed_at - b->start_count + 2 * usual + MORE : outcome.instructions / 8 + MORE;
+    if (enough < b->instruction_limit) b->instruction_limit = enough;
+  }
+  watch(b, departures, w);
+  return outcome;
+}
+
 story_t *explain(box_t *b, const departures_t *departures) {
   files_t files = {0};
   watch_t passing = {.files = &files};
   names_t passing_names = {.files = &files};
   bool passes = false;
+  uint64_t usual = 0;
   if (departures->count) {  // otherwise it would be the same run
     outcome_t normal = watch(b, &(departures_t){0}, &passing);
     passes = !outcome_fails(&normal);
+    if (passes) usual = normal.instructions;
     passing_names = names_of(b->m, &files);
   }
 
@@ -725,7 +741,7 @@ story_t *explain(box_t *b, const departures_t *departures) {
   watch_t w = {.also = &also, .files = &files};
   story_t *story = calloc(1, sizeof *story);
   if (!story) abort();
-  story->outcome = watch(b, departures, &w);
+  story->outcome = watch_failure(b, departures, usual, &w);
   story->state = machine_hash(b->m);
   text_append(&story->output, b->m->text[TEXT_OUTPUT].data, b->m->text[TEXT_OUTPUT].len);
   names_t n = names_of(b->m, &files);

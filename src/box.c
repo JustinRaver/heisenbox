@@ -1,5 +1,7 @@
 #include "box.h"
 
+#include "circle.h"
+
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,8 +12,13 @@
 #include <unistd.h>
 #endif
 
+#define FIRST_LOOK 32000000ull    // instructions after which a run could be going round in circles
+#define LEAST_RULE 400000000ull   // instructions for the rule of a plan, however short the program is
+#define PATIENCE 10000000000ull   // instructions, as long as nobody knows how many the program needs
+#define LEAST_PATIENCE 2000000000ull
+
 void box_init(box_t *b, machine_t *m, int workers) {
-  *b = (box_t){.m = m, .workers = workers, .instruction_limit = 10000000000, .time_limit = 60000000000, .rule_limit = NEVER};
+  *b = (box_t){.m = m, .workers = workers, .instruction_limit = PATIENCE, .patience = PATIENCE, .time_limit = 60000000000, .rule_limit = NEVER};
   b->start = machine_snapshot(m);
   b->start_count = m->cpu.icount;
   b->start_time = machine_time(m);
@@ -23,14 +30,26 @@ static enum stop_reason run_until(box_t *b, const plan_t *plan, uint64_t count) 
   schedule_follow(&b->m->schedule, plan);
   b->m->schedule.rule_end = b->rule_limit == NEVER ? NEVER : b->start_count + b->rule_limit;
   b->m->deadline = b->start_time + b->time_limit;
-  return machine_run(b->m, count);
+  enum stop_reason reason = STOP_LIMIT;
+  for (uint64_t look = 2 * b->usual + FIRST_LOOK; reason == STOP_LIMIT && b->m->cpu.icount < count; look *= 2) {
+    uint64_t next = b->start_count + look;
+    reason = machine_run(b->m, next < count ? next : count);
+    if (reason == STOP_LIMIT) reason = circle_look(b->m, count);
+  }
+  return reason;
 }
 
 void box_set_limits(box_t *b, uint64_t instructions, uint64_t time) {
-  enum { LEAST = 400000000 };
-  b->rule_limit = 4 * instructions + LEAST;
-  b->instruction_limit = b->rule_limit + 4 * instructions + 4ull * LEAST;
+  b->usual = instructions;
+  b->rule_limit = 4 * instructions + LEAST_RULE;
+  if (!b->impatient) b->patience = 10 * instructions + LEAST_PATIENCE;
+  b->instruction_limit = b->rule_limit + instructions + b->patience;
   b->time_limit += time;
+}
+
+void box_expect_hang(box_t *b) {
+  uint64_t enough = b->rule_limit + 4 * b->usual + 4 * LEAST_RULE;
+  if (enough < b->instruction_limit) b->instruction_limit = enough;
 }
 
 void box_skip_start(box_t *b) {

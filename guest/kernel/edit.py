@@ -130,7 +130,8 @@ static struct sched_entity *heisenbox_pick(struct cfs_rq *cfs_rq)
 """, """\
 	if (__hrtimer_start_range_ns(timer, tim, delta_ns, mode, base))
 		hrtimer_reprogram(timer, true);
-	heisenbox_timer(hrtimer_expires_remaining(timer));
+	if (!timer->is_hard) /* those of the scheduler are */
+		heisenbox_timer(hrtimer_expires_remaining(timer));
 
 	unlock_hrtimer_base(timer, &flags);
 """),

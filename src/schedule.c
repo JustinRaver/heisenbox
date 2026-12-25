@@ -138,7 +138,8 @@ void schedule_start(schedule_t *s) {
 
 void schedule_save(const schedule_t *s, schedule_saved_t *saved) {
   *saved = (schedule_saved_t){.threads = malloc(s->thread_count * sizeof *s->threads + 1), .thread_count = s->thread_count, .last = s->last,
-                              .started = s->started, .yielded = s->yielded, .woke = s->woke, .begun_at = s->begun_at};
+                              .started = s->started, .yielded = s->yielded, .woke = s->woke, .begun_at = s->begun_at,
+                              .last_alarm = s->last_alarm};
   if (!saved->threads) abort();
   memcpy(saved->threads, s->threads, s->thread_count * sizeof *s->threads);
   memcpy(saved->timers, s->timers, sizeof s->timers);
@@ -153,7 +154,8 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->last = saved->last;
   s->runnable = 1;
   s->started = saved->started;
-  s->begun_at = saved->begun_at;
+  s->begun_at = s->departed_at = saved->begun_at;
+  s->last_alarm = saved->last_alarm;
   map_clear(&s->by_task);
   for (uint32_t i = 0; i < s->thread_count; i++) *map_put(&s->by_task, s->threads[i].task) = i + 1;
   memcpy(s->timers, saved->timers, sizeof s->timers);
@@ -163,8 +165,9 @@ void schedule_restore(schedule_t *s, const schedule_saved_t *saved) {
   s->delay = 0;
 }
 
-static void timer_started(schedule_t *s, uint64_t ns) {
+static void timer_started(schedule_t *s, uint64_t now, uint64_t ns) {
   if (!s->started || !ns) return;
+  if (now + ns > s->last_alarm) s->last_alarm = now + ns;
   uint64_t *longest = &s->timers[63 - __builtin_clzll(ns)];
   if (ns > *longest) *longest = ns;
 }
@@ -181,7 +184,7 @@ static void take_note(machine_t *m, const uint64_t *arg) {
       if (t && !t->system) s->woke = true;
       break;
     case EVENT_YIELD: s->yielded = true; break;
-    case EVENT_TIMER: timer_started(s, arg[2]); break;
+    case EVENT_TIMER: timer_started(s, machine_time(m), arg[2]); break;
     case EVENT_EXEC: machine_program_started(m, t); break;
     case EVENT_MMAP: machine_program_mapped(m, t, arg[2], arg[3], arg[4], arg[5]); break;
   }
@@ -301,6 +304,7 @@ static uint32_t choose(machine_t *m, const uint32_t *runnable, uint32_t n, choic
   for (uint32_t i = 0; d && i < n; i++)
     if (s->threads[runnable[i]].name == d->next) choice = runnable[i];
   s->path = mix(s->path, mix(departure_key(last->name, why, point, count), s->threads[choice].name));
+  if (choice != dull || why == WHY_POINT) s->departed_at = m->cpu.icount;
   if (s->record && (choice != dull || why == WHY_POINT))
     log_departure(s, (departure_t){last->name, s->threads[choice].name, why, point, count, why == WHY_POINT ? s->delay : 0});
   made->dull = dull;

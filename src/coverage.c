@@ -41,13 +41,17 @@ void coverage_touch(coverage_t *v, uint64_t place, uint32_t thread, uint32_t poi
 }
 
 void coverage_code(coverage_t *v, code_page_t *page, uint32_t slot) {
-  if (v->code_count == MOST_NEW_CODE || map_get(v->known, code_key(page, slot))) return;
+  uint64_t key = code_key(page, slot);
+  if (v->code_count == MOST_NEW_CODE || map_get(v->known, key)) return;
+  v->code[v->code_count].key = key;
   v->code[v->code_count].page = page;
   v->code[v->code_count].pfn = page->pfn;
   v->code[v->code_count++].slot = slot;
 }
 
 void coverage_end(coverage_t *v, cpu_t *c) {
-  for (uint32_t i = 0; i < v->code_count; i++)
-    if (c->code[v->code[i].pfn] == v->code[i].page) v->code[i].page->ops[v->code[i].slot].fn = v->code[i].page->decode;
+  for (uint32_t i = 0; i < v->code_count; i++) {
+    code_page_t *page = c->code[v->code[i].pfn];
+    if (page && page == v->code[i].page) page->ops[v->code[i].slot].fn = page->decode;
+  }
 }

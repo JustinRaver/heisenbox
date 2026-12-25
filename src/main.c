@@ -447,7 +447,8 @@ static void check_started(box_t *b, const outcome_t *o) {
 // An instruction takes a nanosecond in the box, so work counts as time.
 static void set_timeout(box_t *b, const options_t *o) {
   b->time_limit = (uint64_t)(o->timeout * 1e9);
-  if (o->timeout_given) b->instruction_limit = b->time_limit;
+  b->impatient = o->timeout_given;
+  if (b->impatient) b->instruction_limit = b->patience = b->time_limit;
 }
 
 // ---- commands ----

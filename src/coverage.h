@@ -22,7 +22,8 @@ typedef struct {
 
   const map_t *known;     // code that was executed before, by code_key()
   struct {
-    code_page_t *page;
+    uint64_t key;
+    const code_page_t *page;  // may hold another one by now
     uint32_t pfn, slot;
   } code[MOST_NEW_CODE];  // what this run executed besides
   uint32_t code_count;

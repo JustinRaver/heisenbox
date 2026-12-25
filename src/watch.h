@@ -112,6 +112,9 @@ struct watch {
   system_t *systems;       // a ring, too
   uint64_t system_count;
   moments_t *moments;      // null if nobody wants to look
+  bool hangs;              // known before the run: what it does for ever must not push out how it came to that
+  bool full;               // nothing more is written down
+  uint64_t departed_at, entries_then, systems_then;  // the last departure
 };
 
 #define MOST_ENTRIES (1u << 17)

@@ -146,6 +146,7 @@ struct cpu {
   uint64_t sie, sip;
   uint64_t stvec, sscratch, sepc, scause, stval, satp, scounteren, senvcfg;
   uint64_t lr_addr, lr_value, lr_pc;
+  bool clocks_set;         // see syscall_sets_clocks()
 
   // What the interpreter keeps for itself.
   data_tlb_t *data;        // translation tables of the current privilege
@@ -155,6 +156,9 @@ struct cpu {
   uint64_t end;            // the instruction count at which the current budget runs out
   bool reenter;            // the page being executed was changed: look it up again
   uint64_t trap_cause, trap_value;
+  uint64_t clock_reads;    // how often programs have read the clock without the kernel's help
+  uint64_t resumed_at;     // the instruction count when user code was entered last
+  uint64_t stretches;      // how often it was left after at least one instruction
 
   uint8_t *ram;
   uint64_t ram_size;

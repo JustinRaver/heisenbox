@@ -17,7 +17,7 @@ enum stop_reason {
   STOP_POWEROFF,
   STOP_REBOOT,    // also what a guest kernel does after a panic
   STOP_IDLE,      // every thread waits, and nothing will ever wake one
-  STOP_OBSERVER,  // an analysis asked to stop
+  STOP_CIRCLE,    // the threads that can run repeat the same for ever, see circle.h
 };
 
 typedef struct {

@@ -87,6 +87,19 @@ bool syscall_replaces_memory(uint64_t number, const uint64_t *arg, uint64_t resu
   return (number == MMAP && range(result, arg[1], from, to)) || (number == MREMAP && result != arg[0] && range(result, arg[2], from, to));
 }
 
+bool syscall_changes_nothing(uint64_t number, uint64_t result) {
+  enum { EPOLL_PWAIT = 22, PSELECT = 72, PPOLL = 73, FUTEX = 98, SCHED_GETSCHEDULER = 120, SCHED_GETAFFINITY = 123, SCHED_YIELD = 124,
+         GETCPU = 168, GETPID = 172, GETTID = 178, MEMBARRIER = 283, EPOLL_PWAIT2 = 441 };
+  enum { INTERRUPTED = 4, IN_PROGRESS = 115, MOST_ERRORS = 511 };
+  uint64_t error = -result;
+  if (error && error <= MOST_ERRORS) return error != INTERRUPTED && error != IN_PROGRESS;
+  switch (number) {
+    case FUTEX: case SCHED_GETSCHEDULER: case SCHED_GETAFFINITY: case SCHED_YIELD: case GETCPU: case MEMBARRIER: return true;
+    case EPOLL_PWAIT: case PSELECT: case PPOLL: case EPOLL_PWAIT2: return result == 0;  // else an event may have been taken away
+    default: return number >= GETPID && number <= GETTID;
+  }
+}
+
 static const char *const errors[] = {
     [1] = "EPERM", [2] = "ENOENT", [3] = "ESRCH", [4] = "EINTR", [5] = "EIO", [6] = "ENXIO", [7] = "E2BIG", [8] = "ENOEXEC",
     [9] = "EBADF", [10] = "ECHILD", [11] = "EAGAIN", [12] = "ENOMEM", [13] = "EACCES", [14] = "EFAULT", [16] = "EBUSY",

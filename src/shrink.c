@@ -4,6 +4,7 @@
 #define MOST_JOBS 4000
 #define MOST_NAMES 32
 #define LEAST_WORK 50000000000ull  // instructions that may be spent even if the search took less
+#define LEAST_ATTEMPTS 300         // the same, for failures that take long
 #define NOT_FOUND UINT64_MAX
 
 typedef struct {
@@ -128,7 +129,7 @@ static void go_other_ways(effort_t *e, const outcome_t *target, departures_t *d)
 // Most failures need a single departure, so this is worth a try before all others.
 static bool one_is_enough(effort_t *e, const outcome_t *target, departures_t *d) {
   attempt_t a = {.target = target, .all = d, .what = ONLY_ONE};
-  uint64_t found = d->count <= MOST_JOBS ? try_jobs(e, d->count, &a) : NOT_FOUND;
+  uint64_t found = d->count <= MOST_JOBS && d->count <= e->left / e->each / 2 ? try_jobs(e, d->count, &a) : NOT_FOUND;
   if (found == NOT_FOUND) return false;
   d->list[0] = d->list[found];
   d->count = 1;
@@ -175,27 +176,55 @@ static void shorten_delays(box_t *b, const outcome_t *target, departures_t *d) {
   }
 }
 
+static departures_t copy_of(const departures_t *d) {
+  departures_t copy = {malloc(d->count * sizeof *d->list + 1), d->count};
+  if (!copy.list) abort();
+  if (d->count) memcpy(copy.list, d->list, d->count * sizeof *d->list);
+  return copy;
+}
+
+static departures_t shortest(const search_t *s, const outcome_t *target, const departures_t *all) {
+  box_t *b = s->b;
+  departures_t d = copy_of(all);
+  uint64_t each = target->instructions < b->instruction_limit ? target->instructions : b->instruction_limit;
+  effort_t e = {.b = b, .each = each - b->skipped + 1};
+  e.left = s->instructions > LEAST_WORK ? s->instructions : LEAST_WORK;
+  if (e.left < LEAST_ATTEMPTS * e.each) e.left = LEAST_ATTEMPTS * e.each;
+  if (!one_is_enough(&e, target, &d)) {
+    leave_out(&e, target, &d);
+    go_other_ways(&e, target, &d);
+    if (all->count) look_elsewhere(&e, s, target, all, &d);
+  }
+  shorten_delays(b, target, &d);
+
+  // A departure may name a thread that cannot run then. Writes down what really happens.
+  outcome_t outcome;
+  departures_t real = box_record(b, &(plan_t){.list = d.list, .count = d.count}, &outcome);
+  free(d.list);
+  return real;
+}
+
 void shrink(const search_t *s, failure_t *failure) {
   box_t *b = s->b;
   coverage_t *coverage = b->m->schedule.coverage;
   b->m->schedule.coverage = NULL;
-  departures_t *d = &failure->departures, all = {malloc(d->count * sizeof *d->list + 1), d->count};
-  if (!all.list) abort();
-  if (d->count) memcpy(all.list, d->list, d->count * sizeof *d->list);
-  effort_t e = {.b = b, .each = failure->outcome.instructions - b->skipped + 1};
-  e.left = s->instructions > LEAST_WORK ? s->instructions : LEAST_WORK;
-  if (!one_is_enough(&e, &failure->outcome, d)) {
-    leave_out(&e, &failure->outcome, d);
-    go_other_ways(&e, &failure->outcome, d);
-    if (all.count) look_elsewhere(&e, s, &failure->outcome, &all, d);
+  departures_t all = failure->departures;
+  uint64_t limit = b->instruction_limit;
+  bool hangs = failure->outcome.reason != STOP_EXIT;
+  if (hangs) box_expect_hang(b);
+  departures_t d = shortest(s, &failure->outcome, &all);
+  if (hangs) {
+    // The attempts were short, so what they took for a hang can be slow. The result has to hang.
+    b->instruction_limit = limit;
+    outcome_t outcome = box_run(b, &(plan_t){.list = d.list, .count = d.count});
+    if (outcome_same(&failure->outcome, &outcome)) {
+      box_expect_hang(b);
+    } else {
+      free(d.list);
+      d = shortest(s, &failure->outcome, &all);
+    }
   }
-  shorten_delays(b, &failure->outcome, d);
-
-  // A departure may name a thread that cannot run then. Writes down what really happens.
-  outcome_t outcome;
-  departures_t real = box_record(b, &(plan_t){.list = d->list, .count = d->count}, &outcome);
-  free(d->list);
-  *d = real;
   free(all.list);
+  failure->departures = d;
   b->m->schedule.coverage = coverage;
 }

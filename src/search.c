@@ -368,7 +368,7 @@ static void write_report(search_t *s, report_t *r, bool in_full, uint16_t *total
     r->news[r->news_count].pair = (uint16_t)i;
     r->news[r->news_count++].count = count;
   }
-  for (uint32_t i = 0; i < v->code_count; i++) r->code[r->code_count++] = code_key(v->code[i].page, v->code[i].slot);
+  for (uint32_t i = 0; i < v->code_count; i++) r->code[r->code_count++] = v->code[i].key;
   memcpy(r->timers, schedule->timers, sizeof r->timers);
   r->is_new = r->news_count || r->code_count;
   r->too_long = schedule->log_count > MOST_LOGGED;
@@ -553,17 +553,21 @@ static void learn_all_code(search_t *s) {
 
 static bool begin(search_t *s, failure_t *failure) {
   outcome_t outcome = box_run(s->b, &(plan_t){0});
-  learn_all_code(s);
   count_run(s, &outcome);
   s->done = 1;
   s->choices = outcome.choices;
   learn_timers(s, s->b->m->schedule.timers);
   if (outcome_fails(&outcome)) {
-    if (outcome.reason == STOP_LIMIT) box_set_limits(s->b, 0, 0);  // less is enough to see how it hangs
+    if (outcome.reason == STOP_LIMIT) {
+      box_set_limits(s->b, 0, 0);
+      box_expect_hang(s->b);
+    }
     *failure = (failure_t){.outcome = outcome};
     return true;
   }
   box_set_limits(s->b, outcome.instructions, outcome.time);
+  box_run(s->b, &(plan_t){0});  // the first run may have forgotten code, while it was watched
+  learn_all_code(s);
   s->b->m->schedule.coverage = &s->coverage;
   profile(s, &(plan_t){0}, 1);
   keep(s, &outcome, NULL, 0, s->in_order.total, s->in_order.contested)->profiled = true;
