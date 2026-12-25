@@ -678,6 +678,8 @@ static void find_name(inlines_t *in, node_t *node) {
     if (!plain) plain = string_of(in, unit, die.values[NAME]);
     at = reference_of(unit, die.values[die.values[ORIGIN].form ? ORIGIN : SPECIFICATION]);
   }
+  // GCC gives this name and no other one to the function of a lambda.
+  if (plain && !strcmp(plain, "operator()")) plain = "{lambda}";
   node->name = (name_t){.raw = plain, .pretty = (char *)plain};
 }
 

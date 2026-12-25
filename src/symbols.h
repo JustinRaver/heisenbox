@@ -1,6 +1,6 @@
 // Turns addresses of an ELF program into function names, data object names, source files and
 // lines, from its symbol table and its DWARF (versions 2 to 5). The file is
-// untrusted: whatever cannot be read from it is unknown. Names of C++ and legacy Rust are
+// untrusted: whatever cannot be read from it is unknown. Names of C++ and Rust are
 // demangled as far as they are fully understood. One symbols_t is for one thread at a time,
 // because lookups keep the names they make.
 #ifndef HEISENBOX_SYMBOLS_H

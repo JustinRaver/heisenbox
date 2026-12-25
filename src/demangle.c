@@ -60,9 +60,10 @@ static bool source_name(demangler_t *d, const char **name, size_t *length) {
   return true;
 }
 
-// A name as written in the source: compilers give the nameless namespace a name of their own.
+// A name as written in the source: compilers give names of their own to what has none.
 static bool emit_name(demangler_t *d, const char *name, size_t length) {
-  if (length > 10 && !memcmp(name, "_GLOBAL__N", 10)) return emit(d, "(anonymous namespace)", 21);
+  if (length > 10 && !memcmp(name, "_GLOBAL__N", 10)) return emit_text(d, "(anonymous namespace)");
+  if (length > 2 && !memcmp(name, "$_", 2)) return emit_text(d, "{lambda}");
   return emit(d, name, length);
 }
 
@@ -80,6 +81,8 @@ static bool skip_abi_tags(demangler_t *d) {
 
 static bool skip_type(demangler_t *d);
 static bool nested_name(demangler_t *d, bool write);
+static bool local_name(demangler_t *d, bool write);
+static bool nameless(demangler_t *d, bool write);
 
 static bool skip_template_argument(demangler_t *d) {
   if (peek(d) == 'X') return false;  // expressions are not understood
@@ -148,6 +151,8 @@ static bool skip_type_here(demangler_t *d) {
   if (c == 'S') return skip_substitution(d) && skip_optional_arguments(d);
   if (c == 'T') return skip_template_parameter(d) && skip_optional_arguments(d);
   if (c == 'N') return nested_name(d, false);
+  if (c == 'Z') return local_name(d, false) && skip_optional_arguments(d);
+  if (c == 'U') return nameless(d, false);
   if (!c) return false;
   d->at++;
   if (one_of(c, "vwbcahstijlmxynofdegz")) return true;
@@ -175,6 +180,61 @@ static bool rust_hash(const char *name, size_t length) {
   return true;
 }
 
+static const struct {
+  char code[3];
+  const char *means;
+} operators[] = {
+    {"nw", " new"}, {"na", " new[]"}, {"dl", " delete"}, {"da", " delete[]"}, {"aw", " co_await"},
+    {"ps", "+"}, {"ng", "-"}, {"ad", "&"}, {"de", "*"}, {"co", "~"}, {"pl", "+"}, {"mi", "-"}, {"ml", "*"}, {"dv", "/"},
+    {"rm", "%"}, {"an", "&"}, {"or", "|"}, {"eo", "^"}, {"aS", "="}, {"pL", "+="}, {"mI", "-="}, {"mL", "*="},
+    {"dV", "/="}, {"rM", "%="}, {"aN", "&="}, {"oR", "|="}, {"eO", "^="}, {"ls", "<<"}, {"rs", ">>"}, {"lS", "<<="},
+    {"rS", ">>="}, {"eq", "=="}, {"ne", "!="}, {"lt", "<"}, {"gt", ">"}, {"le", "<="}, {"ge", ">="}, {"ss", "<=>"},
+    {"nt", "!"}, {"aa", "&&"}, {"oo", "||"}, {"pp", "++"}, {"mm", "--"}, {"cm", ","}, {"pm", "->*"}, {"pt", "->"},
+    {"cl", "()"}, {"ix", "[]"}};
+
+static bool operator_name(demangler_t *d, bool write) {
+  if (d->end - d->at < 2) return false;
+  const char *code = d->at;
+  d->at += 2;
+  if (!memcmp(code, "cv", 2)) return skip_type(d) && (!write || emit_text(d, "operator (...)"));
+  for (size_t i = 0; i < sizeof operators / sizeof *operators; i++)
+    if (!memcmp(code, operators[i].code, 2)) return !write || (emit_text(d, "operator") && emit_text(d, operators[i].means));
+  return false;
+}
+
+static bool skip_count(demangler_t *d) {
+  while (digit(peek(d))) d->at++;
+  return eat(d, '_');
+}
+
+// A lambda, Ul <parameters> E [<number>] _, or another type without a name, Ut [<number>] _.
+static bool nameless(demangler_t *d, bool write) {
+  if (!eat(d, 'U')) return false;
+  if (eat(d, 't')) return skip_count(d) && (!write || emit_text(d, "{unnamed}"));
+  if (!eat(d, 'l')) return false;
+  while (!eat(d, 'E'))
+    if (!skip_type(d)) return false;
+  return skip_count(d) && (!write || emit_text(d, "{lambda}"));
+}
+
+// The standard library has abbreviations for names that are used a lot.
+static const char *abbreviated(char c) {
+  switch (c) {
+    case 'a': return "allocator";
+    case 'b': return "basic_string";
+    case 's': return "string";
+    case 'i': return "istream";
+    case 'o': return "ostream";
+    case 'd': return "iostream";
+    default: return NULL;
+  }
+}
+
+static bool ends_with(const demangler_t *d, const char *end) {
+  size_t length = strlen(end);
+  return d->length >= length && !memcmp(d->out + d->length - length, end, length);
+}
+
 // N [qualifiers] component... E. Nested names inside template arguments are only skipped.
 static bool nested_name(demangler_t *d, bool write) {
   if (!eat(d, 'N')) return false;
@@ -196,8 +256,18 @@ static bool nested_name(demangler_t *d, bool write) {
     if (finished) return false;
     eat(d, 'L');
     c = peek(d);
+    // What calls a lambda is the lambda, for people.
+    if (write && c == 'c' && d->end - d->at > 1 && d->at[1] == 'l' && ends_with(d, "{lambda}")) {
+      d->at += 2;
+      components++;
+      continue;
+    }
     if (write && components && !emit(d, "::", 2)) return false;
-    if (digit(c)) {
+    if (c == 'U') {
+      if (!nameless(d, write)) return false;
+    } else if (c >= 'a' && c <= 'z') {
+      if (!operator_name(d, write)) return false;
+    } else if (digit(c)) {
       if (!source_name(d, &last, &last_length)) return false;
       if (write && components && peek(d) == 'E' && rust_hash(last, last_length)) {
         d->rust = true;
@@ -207,13 +277,18 @@ static bool nested_name(demangler_t *d, bool write) {
       }
     } else if (c == 'C' || c == 'D') {
       d->at++;
-      if (!write || !last || !one_of(peek(d), c == 'C' ? "123" : "012")) return false;
+      if (!last || !one_of(peek(d), c == 'C' ? "1234" : "0124")) return false;
       d->at++;
-      if ((c == 'D' && !emit(d, "~", 1)) || !emit(d, last, last_length)) return false;
+      if (write && ((c == 'D' && !emit(d, "~", 1)) || !emit(d, last, last_length))) return false;
       finished = true;
     } else if (!components && c == 'S' && d->end - d->at > 1 && d->at[1] == 't') {
       d->at += 2;
       if (write && !emit(d, "std", 3)) return false;
+    } else if (!components && c == 'S' && d->end - d->at > 1 && abbreviated(d->at[1])) {
+      last = abbreviated(d->at[1]);
+      last_length = strlen(last);
+      d->at += 2;
+      if (write && (!emit_text(d, "std::") || !emit_text(d, last))) return false;
     } else if (!components && !write && (c == 'S' || c == 'T')) {
       if (!(c == 'S' ? skip_substitution(d) : skip_template_parameter(d))) return false;
     } else {
@@ -261,8 +336,38 @@ static bool unqualified_name(demangler_t *d) {
   eat(d, 'L');
   const char *name;
   size_t length;
-  if (!source_name(d, &name, &length) || !emit_name(d, name, length) || !skip_abi_tags(d)) return false;
+  if (peek(d) == 'U') return nameless(d, true);
+  if (peek(d) >= 'a' && peek(d) <= 'z') {
+    if (!operator_name(d, true)) return false;
+  } else if (!source_name(d, &name, &length) || !emit_name(d, name, length)) {
+    return false;
+  }
+  if (!skip_abi_tags(d)) return false;
   return peek(d) != 'I' || (skip_template_arguments(d) && emit(d, "<...>", 5));
+}
+
+static bool cpp_name(demangler_t *d) {
+  char c = peek(d);
+  return c == 'N' ? nested_name(d, true) : c == 'Z' ? local_name(d, true) : unqualified_name(d);
+}
+
+// Z <function with its parameters> E <name>: something that is defined inside of a function.
+static bool local_name(demangler_t *d, bool write) {
+  bool before = d->quiet;
+  if (!eat(d, 'Z') || ++d->depth > DEEPEST_TYPE) return false;
+  d->quiet |= !write;
+  if (!cpp_name(d)) return false;
+  while (!eat(d, 'E'))
+    if (!skip_type(d)) return false;
+  if (peek(d) == 's' || peek(d) == 'd' || !emit_text(d, "::") || !cpp_name(d)) return false;
+  if (eat(d, '_')) {  // which one of several with this name
+    bool long_form = eat(d, '_');
+    while (digit(peek(d))) d->at++;
+    if (long_form && !eat(d, '_')) return false;
+  }
+  d->quiet = before;
+  d->depth--;
+  return true;
 }
 
 // ---- Rust, https://doc.rust-lang.org/rustc/symbol-mangling/v0.html ----
@@ -480,6 +585,6 @@ char *demangle(const char *name) {
   if (length > LONGEST_MANGLED || length < 3 || name[0] != '_') return NULL;
   demangler_t d = {.start = name + 2, .at = name + 2, .end = name + length};
   if (name[1] == 'R') return rust_name(&d) ? strdup(d.out) : NULL;
-  if (name[1] != 'Z' || !(peek(&d) == 'N' ? nested_name(&d, true) : unqualified_name(&d))) return NULL;
+  if (name[1] != 'Z' || !cpp_name(&d)) return NULL;
   return !d.rust || unescape_rust(d.out) ? strdup(d.out) : NULL;
 }
