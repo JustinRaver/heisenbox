@@ -38,6 +38,50 @@ static void check_place(symbols_t *s, uint64_t address, const char *function, ui
         shown(file), line, shown(p.function), p.function_offset, shown(p.file), p.line);
 }
 
+// Without inlined functions, symbols_frames gives what symbols_place gives.
+static void check_no_inlines(symbols_t *s, uint64_t from, uint64_t to) {
+  for (uint64_t address = from; address < to; address++) {
+    place_t place, frame = {0};
+    bool known = symbols_place(s, address, &place);
+    uint32_t count = symbols_frames(s, address, &frame, 1);
+    CHECK(count == known && (!known || (same(frame.function, place.function) && same(frame.file, place.file) &&
+                                        frame.line == place.line && frame.function_offset == place.function_offset)),
+          "frames and place differ at %#" PRIx64, address);
+  }
+}
+
+typedef struct {
+  const char *function;
+  const char *file;
+  int line;
+} frame_t;
+
+// The function offset belongs to the last frame.
+static void check_frames(symbols_t *s, uint64_t address, uint64_t offset, int expected, const frame_t *frames) {
+  place_t got[16];
+  int count = (int)symbols_frames(s, address, got, 16);
+  CHECK(count == expected, "at %#" PRIx64 " expected %d frames, got %d", address, expected, count);
+  for (int i = 0; i < count && i < expected; i++)
+    CHECK(same(got[i].function, frames[i].function) && same(got[i].file, frames[i].file) &&
+              got[i].line == frames[i].line && got[i].function_offset == (i == expected - 1 ? offset : 0),
+          "frame %d at %#" PRIx64 " expected %s %s:%d, got %s+%" PRIu64 " %s:%d", i, address, shown(frames[i].function),
+          shown(frames[i].file), frames[i].line, shown(got[i].function), got[i].function_offset, shown(got[i].file),
+          got[i].line);
+  // Fewer places keep the innermost ones.
+  for (int most = 0; most < count; most++) {
+    place_t few[16] = {0};
+    CHECK((int)symbols_frames(s, address, few, (uint32_t)most) == most, "at %#" PRIx64 " most %d", address, most);
+    for (int i = 0; i < most; i++)
+      CHECK(same(few[i].function, got[i].function) && same(few[i].file, got[i].file) && few[i].line == got[i].line,
+            "at %#" PRIx64 " most %d changes frame %d", address, most, i);
+    CHECK(!few[most].function && !few[most].file, "at %#" PRIx64 " wrote more than %d", address, most);
+  }
+}
+
+#define FRAMES(s, address, offset, ...)                                                        \
+  check_frames((s), (address), (offset), sizeof((const frame_t[]){__VA_ARGS__}) / sizeof(frame_t), \
+               (const frame_t[]){__VA_ARGS__})
+
 static void check_object(symbols_t *s, uint64_t address, const char *name, uint64_t offset, uint64_t size) {
   const char *got = NULL;
   uint64_t got_offset = 0, got_size = 0;
@@ -142,6 +186,39 @@ static void test_pie(symbols_t *s) {
   check_address(s, 0xef7, false, 0);
 }
 
+static void test_shapes_frames(symbols_t *s) { check_no_inlines(s, 0x10170, 0x10210); }
+
+// inline.c built as DWARF 5 and as DWARF 4, whose line table names the source differently.
+static void check_inline(symbols_t *s, const char *c) {
+  FRAMES(s, 0x1017c, 0, {"twice", c, 7}, {"entry", c, 18}, {"run", c, 24});
+  FRAMES(s, 0x10184, 8, {"entry", c, 16}, {"run", c, 24});
+  FRAMES(s, 0x10188, 12, {"twice", c, 6}, {"sum", c, 11}, {"entry", c, 20}, {"run", c, 24});
+  FRAMES(s, 0x10194, 24, {"run", c, 25});
+  FRAMES(s, 0x10196, 26, {"sum", c, 11}, {"entry", c, 20}, {"run", c, 24});
+  // The second copy.
+  FRAMES(s, 0x101a8, 44, {"twice", c, 6}, {"sum", c, 11}, {"entry", c, 20}, {"run", c, 25});
+  // The parts that were moved to the end.
+  FRAMES(s, 0x101b8, 60, {"entry", c, 17}, {"run", c, 24});
+  FRAMES(s, 0x101be, 66, {"twice", c, 6}, {"entry", c, 18}, {"run", c, 24});
+  FRAMES(s, 0x101ce, 82, {"twice", c, 6}, {"sum", c, 11}, {"entry", c, 20}, {"run", c, 25});
+  FRAMES(s, 0x101da, 94, {"run", c, 27});
+  FRAMES(s, 0x101de, 0, {"_start", c, 30});
+  check_no_inlines(s, 0x101de, 0x10200);
+}
+
+static void test_inline5(symbols_t *s) { check_inline(s, "/w/inline.c"); }
+static void test_inline4(symbols_t *s) { check_inline(s, "inline.c"); }
+
+static void test_inline_cpp(symbols_t *s) {
+  const char *f = "/w/inline.cpp";
+  FRAMES(s, 0x1017c, 0, {"shop::serve", f, 20});
+  FRAMES(s, 0x10184, 8, {"shop::Till::add", f, 14}, {"shop::serve", f, 20});
+  FRAMES(s, 0x1018c, 16, {"shop::larger<...>", f, 8}, {"shop::Till::add", f, 14}, {"shop::serve", f, 20});
+  FRAMES(s, 0x101a6, 42, {"shop::larger<...>", f, 8}, {"shop::Till::add", f, 14}, {"shop::serve", f, 21});
+  FRAMES(s, 0x101aa, 46, {"shop::Till::add", f, 15}, {"shop::serve", f, 21});
+  FRAMES(s, 0x101ae, 0, {"_start", f, 28});
+}
+
 // ---- ELF files put together here ----
 
 typedef struct {
@@ -180,7 +257,12 @@ typedef struct {
   uint32_t symbol_section_type;  // SHT_SYMTAB or SHT_DYNSYM
   const writer_t *lines, *strings, *line_strings;
   uint64_t debug_flags;
+  const struct debug *entries;  // null where there are none
 } program_t;
+
+typedef struct debug {
+  writer_t lines, strings, line_strings, info, abbrev, string_offsets, addresses, ranges, range_lists;
+} debug_t;
 
 // Sections: nothing, .text at 0x1000 of 0x1000 bytes, symbols, their names, the debug sections, the section names.
 static void build(writer_t *w, const program_t *p) {
@@ -198,39 +280,48 @@ static void build(writer_t *w, const program_t *p) {
     put(&symbols, s->size, 8);
     put_bytes(&names, s->name, strlen(s->name) + 1);
   }
-  static const char section_names[] = "\0.text\0.symtab\0.strtab\0.debug_line\0.debug_str\0.debug_line_str\0.shstrtab";
-  const writer_t empty = {0};
-  const writer_t *contents[] = {NULL, NULL, &symbols, &names, p->lines ? p->lines : &empty,
-                                p->strings ? p->strings : &empty, p->line_strings ? p->line_strings : &empty, NULL};
-  uint64_t offsets[8] = {0}, sizes[8] = {0};
+  static const char section_names[] =
+      "\0.text\0.symtab\0.strtab\0.debug_line\0.debug_str\0.debug_line_str\0.debug_info\0.debug_abbrev\0"
+      ".debug_str_offsets\0.debug_addr\0.debug_ranges\0.debug_rnglists\0.shstrtab";
+  enum { SECTIONS = 14, TEXT = 1, SYMBOLS, DEBUG = 4, NAMES_OF_SECTIONS = SECTIONS - 1 };
+  static const writer_t empty;
+  const writer_t *contents[SECTIONS] = {NULL, NULL, &symbols, &names, p->lines, p->strings, p->line_strings};
+  const debug_t *d = p->entries;
+  if (d) {
+    const writer_t *more[] = {&d->info, &d->abbrev, &d->string_offsets, &d->addresses, &d->ranges, &d->range_lists};
+    memcpy(&contents[DEBUG + 3], more, sizeof more);
+  }
+  uint64_t offsets[SECTIONS] = {0}, sizes[SECTIONS] = {0};
   w->size = 0;
   STRINGS(w, "\177ELF\2\1\1");
   while (w->size < 64) put(w, 0, 1);
-  for (int i = 2; i < 7; i++) {
+  for (int i = SYMBOLS; i < NAMES_OF_SECTIONS; i++) {
+    const writer_t *content = contents[i] ? contents[i] : &empty;
     offsets[i] = w->size;
-    sizes[i] = contents[i]->size;
-    put_bytes(w, contents[i]->data, contents[i]->size);
+    sizes[i] = content->size;
+    put_bytes(w, content->data, content->size);
   }
-  offsets[7] = w->size;
-  sizes[7] = sizeof section_names;
+  offsets[NAMES_OF_SECTIONS] = w->size;
+  sizes[NAMES_OF_SECTIONS] = sizeof section_names;
   put_bytes(w, section_names, sizeof section_names);
   set(w, 40, w->size, 8);
   set(w, 58, 64, 2);
-  set(w, 60, 8, 2);
-  set(w, 62, 7, 2);
-  const uint32_t name_offsets[] = {0, 1, 7, 15, 23, 35, 46, 62};
-  const uint32_t types[] = {0, 1, p->symbol_section_type, 3, 1, 1, 1, 3};
-  for (int i = 0; i < 8; i++) {
-    put(w, name_offsets[i], 4);
-    put(w, types[i], 4);
-    put(w, i == 1 ? 6 : i >= 4 && i < 7 ? p->debug_flags : 0, 8);
-    put(w, i == 1 ? 0x1000 : 0, 8);
+  set(w, 60, SECTIONS, 2);
+  set(w, 62, NAMES_OF_SECTIONS, 2);
+  const char *name = section_names;
+  for (int i = 0; i < SECTIONS; i++) {
+    bool debug = i >= DEBUG && i < NAMES_OF_SECTIONS;
+    put(w, (uint64_t)(name - section_names), 4);
+    name += strlen(name) + 1;
+    put(w, i == SYMBOLS ? p->symbol_section_type : i == 3 || i == NAMES_OF_SECTIONS ? 3 : i ? 1 : 0, 4);
+    put(w, i == TEXT ? 6 : debug ? p->debug_flags : 0, 8);
+    put(w, i == TEXT ? 0x1000 : 0, 8);
     put(w, offsets[i], 8);
-    put(w, i == 1 ? 0x1000 : sizes[i], 8);
-    put(w, i == 2 ? 3 : 0, 4);
+    put(w, i == TEXT ? 0x1000 : sizes[i], 8);
+    put(w, i == SYMBOLS ? 3 : 0, 4);
     put(w, 0, 4);
     put(w, 1, 8);
-    put(w, i == 2 ? 24 : 0, 8);
+    put(w, i == SYMBOLS ? 24 : 0, 8);
   }
 }
 
@@ -375,7 +466,7 @@ static void test_made_programs(writer_t *elf) {
   static writer_t lines, strings, line_strings;
   line_programs(&lines, &strings, &line_strings);
   program_t program = {plain_symbols, sizeof plain_symbols / sizeof *plain_symbols, 2, &lines, &strings,
-                       &line_strings, 0};
+                       &line_strings, 0, NULL};
   build(elf, &program);
   symbols_t *s = symbols_open(elf->data, elf->size);
   CHECK(s, "open failed");
@@ -419,6 +510,301 @@ static void test_made_programs(writer_t *elf) {
   if (!s) return;
   check_place(s, 0x1100, "global_alias", 0, NULL, 0);
   check_place(s, 0x1400, NULL, 0, NULL, 0);
+  symbols_close(s);
+}
+
+// ---- DWARF entries put together here ----
+
+static void put_uleb(writer_t *w, uint64_t value) {
+  do {
+    put(w, (value & 0x7f) | (value > 0x7f ? 0x80 : 0), 1);
+    value >>= 7;
+  } while (value);
+}
+
+// An entry of the table: its code, tag, whether it has children, and pairs of attribute and form.
+static void abbreviation(writer_t *w, unsigned code, unsigned tag, bool children, const unsigned *pairs, size_t count) {
+  put_uleb(w, code);
+  put_uleb(w, tag);
+  put(w, children, 1);
+  for (size_t i = 0; i < count; i++) put_uleb(w, pairs[i]);
+  put(w, 0, 2);
+}
+
+#define ABBREVIATION(w, code, tag, children, ...)                          \
+  abbreviation((w), (code), (tag), (children), (const unsigned[]){__VA_ARGS__}, \
+               sizeof((const unsigned[]){__VA_ARGS__}) / sizeof(unsigned))
+
+// A version 5 line program in the 64-bit format: 0x1500 is line 5 of /comp/long.c.
+static void long_unit(writer_t *w) {
+  put(w, 0xffffffff, 4);
+  size_t length = w->size;
+  put(w, 0, 8);
+  put(w, 5, 2);
+  BYTES(w, 8, 0);
+  size_t header = w->size;
+  put(w, 0, 8);
+  BYTES(w, 2, 1, 1, 0xfd, 12, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1);
+  BYTES(w, 1, 1, 0x08, 1);  // one directory, a string
+  STRINGS(w, "/comp");
+  BYTES(w, 2, 1, 0x1f, 2, 0x0b, 1);  // one file: line_strp, data1
+  put(w, 17, 8);
+  put(w, 0, 1);
+  set(w, header, w->size - header - 8, 8);
+  set_address(w, 0x1500);
+  BYTES(w, 4, 0, 3, 4, 1);
+  BYTES(w, 2, 8);
+  END_SEQUENCE(w);
+  set(w, length, w->size - length - 8, 8);
+}
+
+static void abbreviations(writer_t *w) {
+  // stmt_list, str_offsets_base, addr_base, rnglists_base, low_pc addrx, ranges rnglistx
+  ABBREVIATION(w, 1, 0x11, true, 0x10, 0x17, 0x72, 0x17, 0x73, 0x17, 0x74, 0x17, 0x11, 0x1b, 0x55, 0x23);
+  ABBREVIATION(w, 2, 0x2e, true, 0x11, 0x01, 0x12, 0x06);  // a function: low_pc, high_pc as length
+  // inlined: origin ref4, ranges, call_file data1, call_line data1
+  ABBREVIATION(w, 3, 0x1d, true, 0x31, 0x13, 0x55, 0x17, 0x58, 0x0b, 0x59, 0x0b);
+  // inlined: origin ref_addr, low_pc addrx1, high_pc udata, call_file udata, call_line sdata
+  ABBREVIATION(w, 4, 0x1d, false, 0x31, 0x10, 0x11, 0x29, 0x12, 0x0f, 0x58, 0x0f, 0x59, 0x0d);
+  ABBREVIATION(w, 5, 0x2e, false, 0x47, 0x15);             // a model: specification ref_udata
+  ABBREVIATION(w, 6, 0x2e, false, 0x03, 0x25);             // a declaration: name strx1
+  ABBREVIATION(w, 7, 0x3c, true, 0x72, 0x17);              // partial unit: str_offsets_base
+  ABBREVIATION(w, 8, 0x2e, false, 0x03, 0x08, 0x6e, 0x0e);  // name string, linkage_name strp
+  // inlined: origin ref4, low_pc addr, high_pc data2, call_file data1, call_line data1
+  ABBREVIATION(w, 9, 0x1d, false, 0x31, 0x13, 0x11, 0x01, 0x12, 0x05, 0x58, 0x0b, 0x59, 0x0b);
+  ABBREVIATION(w, 10, 0x11, true, 0x11, 0x01, 0x10, 0x06);  // version 2 unit: low_pc, stmt_list data4
+  ABBREVIATION(w, 11, 0x2e, true, 0x55, 0x06);              // function with ranges data4
+  // inlined: origin ref_addr, ranges data4, call_file data1, call_line data2
+  ABBREVIATION(w, 12, 0x1d, false, 0x31, 0x10, 0x55, 0x06, 0x58, 0x0b, 0x59, 0x05);
+  ABBREVIATION(w, 13, 0x2e, false, 0x03, 0x16, 0x2007, 0x08);  // name indirect, MIPS_linkage_name string
+  ABBREVIATION(w, 14, 0x2e, false, 0x03, 0x16);                // name indirect
+  // Forms that are only skipped: block1, block2, block4, block, exprloc, data16, flag_present, implicit_const
+  put_uleb(w, 15);
+  BYTES(w, 0x0b, 0, 0x1c, 0x0a, 0x1d, 0x03, 0x1e, 0x04, 0x1f, 0x09, 0x20, 0x18, 0x21, 0x1e, 0x22, 0x19, 0x23, 0x21,
+        0x7f, 0, 0);
+  ABBREVIATION(w, 16, 0x11, true, 0x11, 0x01, 0x12, 0x07);  // unit: low_pc, high_pc data8
+  ABBREVIATION(w, 17, 0x2e, false, 0x03, 0x99);             // an unknown form
+  put(w, 0, 1);
+}
+
+// A unit of version 5; returns where it starts and where its length goes.
+static size_t begin_entries(writer_t *w, unsigned type, unsigned offset_size, size_t *length) {
+  size_t start = w->size;
+  if (offset_size == 8) put(w, 0xffffffff, 4);
+  *length = w->size;
+  put(w, 0, offset_size);
+  put(w, 5, 2);
+  BYTES(w, (uint8_t)type, 8);
+  put(w, 0, offset_size);
+  return start;
+}
+
+static void end_entries(writer_t *w, size_t length, unsigned offset_size) {
+  set(w, length, w->size - length - offset_size, offset_size);
+}
+
+static void made_entries(debug_t *d) {
+  memset(d, 0, sizeof *d);
+  writer_t *w = &d->info;
+  line_programs(&d->lines, &d->strings, &d->line_strings);
+  size_t new_program = d->lines.size;
+  new_unit(&d->lines);
+  long_unit(&d->lines);
+  STRINGS(&d->line_strings, "long.c");
+  abbreviations(&d->abbrev);
+
+  size_t plain = d->strings.size;
+  STRINGS(&d->strings, "plain");
+  size_t mangled = d->strings.size;
+  STRINGS(&d->strings, "_ZN4deep5innerEv");
+
+  put(&d->string_offsets, 0, 8);
+  put(&d->string_offsets, plain, 4);
+
+  put(&d->addresses, 0, 8);
+  const uint64_t indexed[] = {0x1400, 0x1410, 0x1414, 0x1418, 0x1402};
+  for (int i = 0; i < 5; i++) put(&d->addresses, indexed[i], 8);
+
+  writer_t *r = &d->range_lists;
+  put(r, 0, 12);             // the header
+  size_t offsets = r->size;  // rnglists_base, followed by one offset
+  put(r, 4, 4);
+  BYTES(r, 7);               // start_length: the whole unit
+  put(r, 0x1400, 8);
+  put_uleb(r, 0x200);
+  put(r, 0, 1);
+  size_t mid = r->size;
+  BYTES(r, 1, 0);            // base_addressx 0x1400
+  BYTES(r, 4, 0, 8);         // offset_pair 0x1400..0x1408
+  BYTES(r, 2, 1, 2);         // startx_endx 0x1410..0x1414
+  BYTES(r, 3, 3, 4);         // startx_length 0x1418..0x141c
+  BYTES(r, 5);               // base_address
+  put(r, 0x1420, 8);
+  BYTES(r, 4, 0, 4);         // 0x1420..0x1424
+  BYTES(r, 6);               // start_end
+  put(r, 0x1428, 8);
+  put(r, 0x142c, 8);
+  BYTES(r, 7);               // start_length
+  put(r, 0x1430, 8);
+  BYTES(r, 4);
+  BYTES(r, 2, 100, 101);     // indexes beyond .debug_addr
+  put(r, 0, 1);
+
+  // The unit of names, in the 64-bit format.
+  size_t length;
+  begin_entries(w, 3, 8, &length);
+  put_uleb(w, 7);
+  put(w, 8, 8);
+  size_t inner = w->size;
+  put_uleb(w, 8);
+  STRINGS(w, "inner");
+  put(w, mangled, 8);
+  put(w, 0, 1);
+  end_entries(w, length, 8);
+
+  size_t unit = begin_entries(w, 1, 4, &length);
+  put_uleb(w, 1);
+  put(w, new_program, 4);
+  put(w, 8, 4);
+  put(w, 8, 4);
+  put(w, offsets, 4);
+  put_uleb(w, 0);
+  put_uleb(w, 0);
+  size_t declaration = w->size - unit;
+  put_uleb(w, 6);
+  put(w, 0, 1);
+  size_t model = w->size - unit;
+  put_uleb(w, 5);
+  put_uleb(w, declaration);
+  put_uleb(w, 2);  // the function at 0x1400
+  put(w, 0x1400, 8);
+  put(w, 0x100, 4);
+  put_uleb(w, 3);  // the model, inlined at b.h:7
+  put(w, model, 4);
+  put(w, mid, 4);
+  BYTES(w, 1, 7);
+  put_uleb(w, 4);  // inner, inlined into it at c.h:9
+  put(w, inner, 4);
+  put(w, 4, 1);    // 0x1402
+  put_uleb(w, 2);
+  BYTES(w, 2, 9);
+  put(w, 0, 1);
+  size_t itself = w->size - unit;
+  put_uleb(w, 9);  // refers to itself, so it has no name; call_file beyond the files
+  put(w, itself, 4);
+  put(w, 0x1440, 8);
+  put(w, 4, 2);
+  BYTES(w, 99, 5);
+  put(w, 0, 2);
+  end_entries(w, length, 4);
+
+  // Version 2: the size of ref_addr is that of an address.
+  size_t old = w->size;
+  put(w, 0, 4);
+  put(w, 2, 2);
+  put(w, 0, 4);
+  put(w, 8, 1);
+  put_uleb(w, 10);
+  put(w, 0x1600, 8);
+  put(w, 0, 4);
+  size_t mips = w->size;
+  put_uleb(w, 13);
+  BYTES(w, 0x08);
+  STRINGS(w, "unused");
+  STRINGS(w, "_ZN3old4nameEv");
+  size_t indirect = w->size;
+  put_uleb(w, 14);
+  BYTES(w, 0x0e);  // indirect: strp
+  put(w, plain, 4);
+  put_uleb(w, 15);
+  BYTES(w, 1, 0xaa, 1, 0, 0xaa, 1, 0, 0, 0, 0xaa, 1, 0xaa, 1, 0xaa);
+  put(w, 0, 16);
+  put_uleb(w, 11);
+  put(w, 0, 4);
+  put_uleb(w, 12);
+  put(w, mips, 8);
+  put(w, 64, 4);
+  put(w, 2, 1);
+  put(w, 300, 2);
+  put_uleb(w, 12);
+  put(w, indirect, 8);
+  put(w, 96, 4);
+  put(w, 1, 1);
+  put(w, 8, 2);
+  put(w, 0, 2);
+  set(w, old, w->size - old - 4, 4);
+  writer_t *o = &d->ranges;
+  put(o, 0x10, 8), put(o, 0x20, 8);         // the function: 0x1610..0x1620 from low_pc
+  put(o, UINT64_MAX, 8), put(o, 0x1620, 8);  // a new base
+  put(o, 0, 8), put(o, 0x10, 8);
+  put(o, 0, 16);
+  // at 64 and at 96
+  put(o, 0x14, 8), put(o, 0x18, 8);
+  put(o, 0, 16);
+  put(o, 0x20, 8), put(o, 0x24, 8);
+  put(o, 0, 16);
+
+  // A unit that cannot be read to its end: what stands before the unknown form counts.
+  size_t broken = begin_entries(w, 1, 4, &length);
+  put_uleb(w, 16);
+  put(w, 0x1700, 8);
+  put(w, 0x100, 8);
+  put_uleb(w, 2);
+  put(w, 0x1700, 8);
+  put(w, 0x10, 4);
+  size_t name = w->size - broken;
+  put_uleb(w, 8);
+  STRINGS(w, "inner");
+  put(w, mangled, 4);
+  put_uleb(w, 9);
+  put(w, name, 4);
+  put(w, 0x1700, 8);
+  put(w, 4, 2);
+  BYTES(w, 0, 3);
+  put_uleb(w, 17);
+  put(w, 0, 8);
+  end_entries(w, length, 4);
+}
+
+static const symbol_t entry_symbols[] = {
+    {"holder", 0x1400, 0x100, GLOBAL_FUNC, 1},
+    {"older", 0x1600, 0x100, GLOBAL_FUNC, 1},
+};
+
+static void build_entries(writer_t *elf, uint64_t debug_flags) {
+  static debug_t d;
+  made_entries(&d);
+  build(elf, &(program_t){entry_symbols, 2, 2, &d.lines, &d.strings, &d.line_strings, debug_flags, &d});
+}
+
+static void test_made_entries(writer_t *elf) {
+  build_entries(elf, 0);
+  symbols_t *s = symbols_open(elf->data, elf->size);
+  CHECK(s, "open failed");
+  if (!s) return;
+  FRAMES(s, 0x1400, 0, {"plain", "/comp/a.c", 1}, {"holder", "/comp/rel_d/b.h", 7});
+  FRAMES(s, 0x1402, 2, {"deep::inner", "/comp/rel_d/b.h", 2}, {"plain", "/sys/c.h", 9}, {"holder", "/comp/rel_d/b.h", 7});
+  // Every kind of entry of a range list, and the gaps between them.
+  const uint64_t inside[] = {0x1407, 0x1410, 0x1413, 0x1418, 0x141b, 0x1420, 0x1423, 0x1428, 0x142b, 0x1430, 0x1433};
+  for (int i = 0; i < 11; i++)
+    FRAMES(s, inside[i], inside[i] - 0x1400, {"plain", NULL, 0}, {"holder", "/comp/rel_d/b.h", 7});
+  const uint64_t outside[] = {0x1408, 0x140f, 0x1414, 0x141c, 0x1424, 0x142c, 0x1434, 0x1444};
+  for (int i = 0; i < 8; i++) check_no_inlines(s, outside[i], outside[i] + 1);
+  FRAMES(s, 0x1440, 0x40, {NULL, NULL, 0}, {"holder", NULL, 0});
+  FRAMES(s, 0x1500, 0, {NULL, "/comp/long.c", 5});
+  check_no_inlines(s, 0x1600, 0x1614);
+  FRAMES(s, 0x1614, 0x14, {"old::name", NULL, 0}, {"older", "sub/one.h", 300});
+  FRAMES(s, 0x1620, 0x20, {"plain", NULL, 0}, {"older", "main.c", 8});
+  check_no_inlines(s, 0x1624, 0x1700);
+  // No symbol reaches here.
+  FRAMES(s, 0x1700, 0, {"deep::inner", NULL, 0}, {NULL, NULL, 0});
+  symbols_close(s);
+
+  build_entries(elf, 0x800);  // compressed debug sections
+  s = symbols_open(elf->data, elf->size);
+  CHECK(s, "open failed");
+  if (!s) return;
+  check_no_inlines(s, 0x1400, 0x1440);
   symbols_close(s);
 }
 
@@ -499,10 +885,15 @@ static size_t touched;  // keeps the reads of names from being left out
 static void look_up(const uint8_t *data, size_t size) {
   symbols_t *s = symbols_open(data, size);
   if (!s) return;
-  const uint64_t starts[] = {0x270, 0x1000, 0x1100, 0x1400, 0x10170, 0x101f0, 0x11000, 0};
-  for (int i = 0; i < 64; i++) {
-    uint64_t address = starts[i % 8] + next() % 0x140, offset, extent;
-    place_t p;
+  const uint64_t starts[] = {0x270, 0x1000, 0x1100, 0x1400, 0x1600, 0x10170, 0x101b0, 0x101f0, 0x11000, 0};
+  for (int i = 0; i < 80; i++) {
+    uint64_t address = starts[i % 10] + next() % 0x140, offset, extent;
+    place_t p, frames[8];
+    uint32_t count = symbols_frames(s, address, frames, 1 + (uint32_t)(next() % 8));
+    for (uint32_t k = 0; k < count; k++) {
+      if (frames[k].function) touched += strlen(frames[k].function);
+      if (frames[k].file) touched += strlen(frames[k].file);
+    }
     if (symbols_place(s, address, &p)) touched += strlen(p.function ? p.function : p.file);
     const char *name;
     if (symbols_object(s, address, &name, &offset, &extent)) touched += strlen(name);
@@ -555,14 +946,17 @@ int main(int argc, char **argv) {
     const char *name;
     void (*test)(symbols_t *);
   } programs[] = {{"shapes.elf", test_shapes}, {"dwarf4.elf", test_dwarf4}, {"cpp.elf", test_cpp},
-                  {"pie.elf", test_pie}};
-  for (int i = 0; i < 4; i++) {
+                  {"pie.elf", test_pie}, {"shapes.elf", test_shapes_frames}, {"inline5.elf", test_inline5},
+                  {"inline4.elf", test_inline4}, {"inlinecpp.elf", test_inline_cpp}};
+  int damaged = 0;
+  for (size_t i = 0; i < sizeof programs / sizeof *programs; i++) {
     buffer_t file = load(argv[1], programs[i].name);
     symbols_t *s = symbols_open(file.data, file.size);
     CHECK(s, "cannot open %s", programs[i].name);
     if (s) programs[i].test(s);
     symbols_close(s);
     test_damaged(file.data, file.size, 4000);
+    damaged += 4000;
     free(file.data);
   }
 
@@ -575,13 +969,16 @@ int main(int argc, char **argv) {
   static writer_t lines, strings, line_strings;
   line_programs(&lines, &strings, &line_strings);
   build(&elf, &(program_t){plain_symbols, sizeof plain_symbols / sizeof *plain_symbols, 2, &lines, &strings,
-                           &line_strings, 0});
+                           &line_strings, 0, NULL});
   test_damaged(elf.data, elf.size, 8000);
   test_names(&elf);
   build_names(&elf);
   test_damaged(elf.data, elf.size, 4000);
+  test_made_entries(&elf);
+  build_entries(&elf, 0);
+  test_damaged(elf.data, elf.size, 20000);
 
   CHECK(touched, "the damaged files gave nothing to read");
-  printf("symbols: %d checks, %d failed, 28000 damaged files\n", checks, failures);
+  printf("symbols: %d checks, %d failed, %d damaged files\n", checks, failures, damaged + 8000 + 4000 + 20000);
   return failures ? 1 : 0;
 }

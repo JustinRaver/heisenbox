@@ -7,6 +7,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bytes.h"
+#include "inlines.h"
+
 enum { ELF_HEADER = 64, SEGMENT_HEADER = 56, SECTION_HEADER = 64, SYMBOL_ENTRY = 24 };
 enum { PT_LOAD = 1, PN_XNUM = 0xffff };
 enum { SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_NOBITS = 8, SHT_DYNSYM = 11 };
@@ -25,27 +28,6 @@ enum {
 #define LONGEST_PATH 4096
 #define LONGEST_MANGLED 4096
 #define DEEPEST_TYPE 32
-
-typedef struct {
-  const uint8_t *data;
-  size_t size;
-} bytes_t;
-
-// An address range. `cover` is the span up to this one, in order of start, that reaches furthest.
-typedef struct {
-  uint64_t start, end;
-  size_t cover, item;
-} span_t;
-
-typedef struct {
-  span_t *list;
-  size_t count, cap;
-} spans_t;
-
-typedef struct {
-  const char *raw;
-  char *pretty;  // made at the first lookup; the same as `raw` if there is nothing to demangle
-} name_t;
 
 typedef struct {
   name_t *list;
@@ -71,6 +53,13 @@ typedef struct {
   uint64_t offset, address, size;
 } segment_t;
 
+// Where the files of one line program are among all sources.
+typedef struct {
+  uint64_t offset;  // in .debug_line
+  size_t first_source, source_count;
+  uint16_t version;
+} line_program_t;
+
 struct symbols {
   bytes_t file;
   uint64_t section_table, section_count;
@@ -90,100 +79,14 @@ struct symbols {
     sequence_t *list;
     size_t count, cap;
   } sequences;
-  bytes_t strings, line_strings;
+  struct {
+    line_program_t *list;
+    size_t count, cap;
+  } line_programs;  // in order of offset
+  dwarf_t dwarf;
+  inlines_t *inlines;  // made at the first call of symbols_frames
   bool out_of_memory;
 };
-
-// Makes room for one more element. False if there is no memory, which makes symbols_open fail.
-static bool grow(symbols_t *s, void *list, size_t count, size_t *cap, size_t each) {
-  if (count < *cap) return true;
-  size_t bigger = *cap ? *cap * 2 : 64;
-  void *old;
-  memcpy(&old, list, sizeof old);
-  void *grown = bigger <= SIZE_MAX / each ? realloc(old, bigger * each) : NULL;
-  if (!grown) {
-    s->out_of_memory = true;
-    return false;
-  }
-  memcpy(list, &grown, sizeof grown);
-  *cap = bigger;
-  return true;
-}
-
-#define PUSH(s, array, ...)                                                                       \
-  (grow((s), &(array).list, (array).count, &(array).cap, sizeof *(array).list)                    \
-       ? ((array).list[(array).count++] = (__VA_ARGS__), true)                                    \
-       : false)
-
-// ---- reading bytes ----
-
-static bool within(uint64_t offset, uint64_t length, uint64_t size) { return offset <= size && length <= size - offset; }
-
-typedef struct {
-  const uint8_t *at, *end;
-  bool bad;  // something did not fit; everything read since then is 0
-} cursor_t;
-
-static cursor_t cursor(bytes_t b) { return (cursor_t){.at = b.data, .end = b.data ? b.data + b.size : NULL}; }
-
-static size_t left(const cursor_t *c) { return (size_t)(c->end - c->at); }
-
-static bytes_t take(cursor_t *c, uint64_t length) {
-  if (c->bad || length > left(c)) {
-    c->bad = true;
-    c->at = c->end;
-    return (bytes_t){0};
-  }
-  bytes_t b = {c->at, (size_t)length};
-  c->at += length;
-  return b;
-}
-
-static uint64_t fixed(cursor_t *c, unsigned width) {
-  bytes_t b = take(c, width);
-  uint64_t value = 0;
-  for (size_t i = b.size; i-- > 0;) value = value << 8 | b.data[i];
-  return value;
-}
-
-static uint8_t u8(cursor_t *c) { return (uint8_t)fixed(c, 1); }
-static uint16_t u16(cursor_t *c) { return (uint16_t)fixed(c, 2); }
-static uint32_t u32(cursor_t *c) { return (uint32_t)fixed(c, 4); }
-static uint64_t u64(cursor_t *c) { return fixed(c, 8); }
-
-static uint64_t leb(cursor_t *c, bool with_sign) {
-  uint64_t value = 0;
-  unsigned shift = 0;
-  uint8_t byte;
-  do {
-    byte = u8(c);
-    if (shift < 64) value |= (uint64_t)(byte & 0x7f) << shift, shift += 7;
-  } while (byte & 0x80);
-  if (with_sign && shift < 64 && byte & 0x40) value |= ~(uint64_t)0 << shift;
-  return value;
-}
-
-static uint64_t uleb(cursor_t *c) { return leb(c, false); }
-
-static const char *text(cursor_t *c) {
-  const uint8_t *nul = c->bad || !left(c) ? NULL : memchr(c->at, 0, left(c));
-  if (!nul) {
-    c->bad = true;
-    c->at = c->end;
-    return "";
-  }
-  return (const char *)take(c, (uint64_t)(nul - c->at) + 1).data;
-}
-
-// Cuts a table of strings after its last terminator, so that every offset below the size starts a whole string.
-static bytes_t string_table(bytes_t b) {
-  while (b.size && b.data[b.size - 1]) b.size--;
-  return b;
-}
-
-static const char *string_at(bytes_t table, uint64_t offset) {
-  return offset < table.size ? (const char *)table.data + offset : NULL;
-}
 
 // ---- the parts of the ELF file ----
 
@@ -221,16 +124,12 @@ static void read_segments(symbols_t *s, uint64_t table, uint64_t count) {
     segment_t segment = {.offset = u64(&c), .address = u64(&c)};
     u64(&c);
     segment.size = u64(&c);
-    if (!grow(s, &s->segments, s->segment_count, &s->segment_cap, sizeof *s->segments)) return;
+    if (!grow(&s->out_of_memory, &s->segments, s->segment_count, &s->segment_cap, sizeof *s->segments)) return;
     s->segments[s->segment_count++] = segment;
   }
 }
 
 // ---- address ranges ----
-
-static uint64_t after(uint64_t start, uint64_t length) {
-  return length > UINT64_MAX - start ? UINT64_MAX : start + length;
-}
 
 static int by_start(const void *a, const void *b) {
   const span_t *x = a, *y = b;
@@ -247,21 +146,6 @@ static void spans_index(spans_t *spans) {
     if (spans->list[i].end > spans->list[furthest].end) furthest = i;
     spans->list[i].cover = furthest;
   }
-}
-
-// The span that starts last among those not above the address, or, if that one has ended, one that still reaches it.
-static const span_t *spans_find(const spans_t *spans, uint64_t address) {
-  size_t low = 0, high = spans->count;
-  while (low < high) {
-    size_t middle = low + (high - low) / 2;
-    if (spans->list[middle].start <= address) low = middle + 1;
-    else high = middle;
-  }
-  if (!low) return NULL;
-  const span_t *last = &spans->list[low - 1];
-  if (address < last->end) return last;
-  const span_t *cover = &spans->list[last->cover];
-  return address < cover->end ? cover : NULL;
 }
 
 // ---- symbols ----
@@ -374,6 +258,7 @@ typedef struct {
 
 typedef struct {
   uint16_t version;
+  uint8_t offset_size;  // 4, or 8 in the 64-bit format
   uint8_t min_length, max_operations, line_range, opcode_base;
   int8_t line_base;
   const uint8_t *operand_counts;
@@ -417,13 +302,14 @@ typedef struct {
   uint64_t directory;
 } entry_t;
 
-static void read_field(const symbols_t *s, cursor_t *c, uint64_t content, uint64_t form, entry_t *entry) {
+static void read_field(const symbols_t *s, cursor_t *c, const unit_t *unit, uint64_t content, uint64_t form,
+                       entry_t *entry) {
   const char *string = NULL;
   uint64_t number = 0;
   switch (form) {
     case FORM_STRING: string = text(c); break;
-    case FORM_STRP: string = string_at(s->strings, u32(c)); break;
-    case FORM_LINE_STRP: string = string_at(s->line_strings, u32(c)); break;
+    case FORM_STRP: string = string_at(s->dwarf.strings, fixed(c, unit->offset_size)); break;
+    case FORM_LINE_STRP: string = string_at(s->dwarf.line_strings, fixed(c, unit->offset_size)); break;
     case FORM_UDATA: number = uleb(c); break;
     case FORM_DATA1: number = u8(c); break;
     case FORM_DATA2: number = u16(c); break;
@@ -454,7 +340,7 @@ static void read_entries(symbols_t *s, cursor_t *c, unit_t *unit, bool files) {
     entry_t entry = {0};
     for (unsigned j = 0; j < fields; j++) {
       uint64_t content = uleb(&field), form = uleb(&field);
-      read_field(s, c, content, form, &entry);
+      read_field(s, c, unit, content, form, &entry);
     }
     if (c->bad || !entry.path) c->bad = true;
     else if (files) add_source(s, unit, entry.path, entry.directory);
@@ -467,7 +353,7 @@ static bool read_header(symbols_t *s, cursor_t *program, unit_t *unit) {
   unit->version = u16(program);
   if (unit->version < 2 || unit->version > 5) return false;
   if (unit->version >= 5) u16(program);  // address and segment selector sizes
-  uint64_t length = u32(program);
+  uint64_t length = fixed(program, unit->offset_size);
   cursor_t c = cursor(take(program, length));
   unit->min_length = u8(&c);
   unit->max_operations = unit->version >= 4 ? u8(&c) : 1;
@@ -577,15 +463,20 @@ static void run_program(symbols_t *s, cursor_t c, const unit_t *unit) {
 static void read_lines(symbols_t *s, bytes_t section) {
   cursor_t c = cursor(section);
   while (left(&c) && !c.bad && !s->out_of_memory) {
-    uint64_t length = u32(&c);
+    uint64_t offset = (uint64_t)(c.at - section.data), length = u32(&c);
+    unit_t unit = {.offset_size = 4};
     if (length == 0xffffffff) {
-      take(&c, u64(&c));  // 64-bit DWARF is not read
-      continue;
+      length = u64(&c);
+      unit.offset_size = 8;
+    } else if (length >= 0xfffffff0) {
+      return;
     }
-    if (length >= 0xfffffff0) return;
     cursor_t program = cursor(take(&c, length));
-    unit_t unit = {0};
-    if (read_header(s, &program, &unit)) run_program(s, program, &unit);
+    if (read_header(s, &program, &unit)) {
+      run_program(s, program, &unit);
+      PUSH(s, s->line_programs,
+           (line_program_t){offset, unit.first_source, s->sources.count - unit.first_source, unit.version});
+    }
     free(unit.directories.list);
   }
 }
@@ -593,15 +484,30 @@ static void read_lines(symbols_t *s, bytes_t section) {
 static void read_sections(symbols_t *s, uint64_t names_index) {
   section_t section, names_section;
   bytes_t names = {0}, lines = {0};
+  dwarf_t *d = &s->dwarf;
+  const struct {
+    const char *name;
+    bytes_t *contents;
+    bool strings;
+  } wanted[] = {{".debug_line", &lines, false},
+                {".debug_info", &d->info, false},
+                {".debug_abbrev", &d->abbrev, false},
+                {".debug_str", &d->strings, true},
+                {".debug_line_str", &d->line_strings, true},
+                {".debug_str_offsets", &d->string_offsets, false},
+                {".debug_addr", &d->addresses, false},
+                {".debug_ranges", &d->ranges, false},
+                {".debug_rnglists", &d->range_lists, false}};
   if (section_header(s, names_index, &names_section)) names = string_table(contents(s, &names_section));
   for (uint64_t i = 0; i < s->section_count && section_header(s, i, &section); i++) {
     if (section.flags & SHF_ALLOC && section.flags & SHF_EXECINSTR)
       PUSH(s, s->code, (span_t){.start = section.address, .end = after(section.address, section.size)});
     const char *name = string_at(names, section.name);
     if (!name) continue;
-    if (!strcmp(name, ".debug_line")) lines = contents(s, &section);
-    else if (!strcmp(name, ".debug_str")) s->strings = string_table(contents(s, &section));
-    else if (!strcmp(name, ".debug_line_str")) s->line_strings = string_table(contents(s, &section));
+    for (size_t j = 0; j < sizeof wanted / sizeof *wanted; j++) {
+      if (strcmp(name, wanted[j].name)) continue;
+      *wanted[j].contents = wanted[j].strings ? string_table(contents(s, &section)) : contents(s, &section);
+    }
   }
   spans_index(&s->code);
   read_symbols(s);
@@ -872,7 +778,7 @@ static bool demangle(demangler_t *d, const char *name) {
 }
 
 static const char *pretty_name(name_t *name) {
-  if (!name->pretty) {
+  if (!name->pretty && name->raw) {
     demangler_t d;
     name->pretty = demangle(&d, name->raw) ? strdup(d.out) : (char *)name->raw;
   }
@@ -915,13 +821,13 @@ symbols_t *symbols_open(const void *data, size_t size) {
 }
 
 static void free_names(names_t *names) {
-  for (size_t i = 0; i < names->count; i++)
-    if (names->list[i].pretty != names->list[i].raw) free(names->list[i].pretty);
+  for (size_t i = 0; i < names->count; i++) free_name(&names->list[i]);
   free(names->list);
 }
 
 void symbols_close(symbols_t *s) {
   if (!s) return;
+  inlines_close(s->inlines);
   for (size_t i = 0; i < s->sources.count; i++) free(s->sources.list[i].path);
   free_names(&s->function_names);
   free_names(&s->object_names);
@@ -933,6 +839,7 @@ void symbols_close(symbols_t *s) {
   free(s->functions.list);
   free(s->objects.list);
   free(s->lines.list);
+  free(s->line_programs.list);
   free(s);
 }
 
@@ -990,6 +897,47 @@ bool symbols_place(const symbols_t *s, uint64_t address, place_t *out) {
   }
   find_line(s, address, out);
   return out->function || out->file;
+}
+
+// The path of the file in which a function was inlined, null if unknown.
+static const char *call_path(const symbols_t *s, const inlined_t *frame) {
+  size_t low = 0, high = s->line_programs.count;
+  while (low < high) {
+    size_t middle = low + (high - low) / 2;
+    if (s->line_programs.list[middle].offset < frame->line_program) low = middle + 1;
+    else high = middle;
+  }
+  if (low == s->line_programs.count || s->line_programs.list[low].offset != frame->line_program) return NULL;
+  const line_program_t *program = &s->line_programs.list[low];
+  uint64_t index = program->version >= 5 ? frame->call_file : frame->call_file - 1;
+  if (index >= program->source_count) return NULL;
+  return source_path(&s->sources.list[program->first_source + (size_t)index]);
+}
+
+uint32_t symbols_frames(symbols_t *s, uint64_t address, place_t *out, uint32_t most) {
+  place_t place;
+  bool known = symbols_place(s, address, &place);
+  if (!most) return 0;
+  if (!s->inlines && s->dwarf.info.size) s->inlines = inlines_open(&s->dwarf, &s->code);
+  inlined_t frame;
+  if (!s->inlines || !inlines_find(s->inlines, address, &frame)) {
+    if (known) out[0] = place;
+    return known;
+  }
+  const char *file = place.file;
+  int line = place.line;
+  uint32_t count = 0;
+  do {
+    out[count++] = (place_t){.function = pretty_name(frame.name), .file = file, .line = line};
+    file = frame.call_line && frame.call_line <= INT_MAX ? call_path(s, &frame) : NULL;
+    line = file ? (int)frame.call_line : 0;
+  } while (count < most && inlines_outer(s->inlines, &frame));
+  if (count < most) {
+    place.file = file;
+    place.line = line;
+    out[count++] = place;
+  }
+  return count;
 }
 
 bool symbols_object(const symbols_t *s, uint64_t address, const char **name, uint64_t *offset, uint64_t *size) {
