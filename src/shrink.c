@@ -3,7 +3,7 @@
 
 #define MOST_JOBS 4000
 #define MOST_NAMES 32
-#define LEAST_WORK 100000000000ull  // instructions that may be spent even if the search took less
+#define LEAST_WORK 50000000000ull  // instructions that may be spent even if the search took less
 #define NOT_FOUND UINT64_MAX
 
 typedef struct {
@@ -183,7 +183,7 @@ void shrink(const search_t *s, failure_t *failure) {
   if (!all.list) abort();
   if (d->count) memcpy(all.list, d->list, d->count * sizeof *d->list);
   effort_t e = {.b = b, .each = failure->outcome.instructions - b->skipped + 1};
-  e.left = s->instructions * 2 > LEAST_WORK ? s->instructions * 2 : LEAST_WORK;
+  e.left = s->instructions > LEAST_WORK ? s->instructions : LEAST_WORK;
   if (!one_is_enough(&e, &failure->outcome, d)) {
     leave_out(&e, &failure->outcome, d);
     go_other_ways(&e, &failure->outcome, d);
