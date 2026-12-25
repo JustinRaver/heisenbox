@@ -1,6 +1,7 @@
 """A pool that hands out at most one connection, or so it says.
 
-    heisenbox test --image python:3.14-alpine --add examples/pool.py python3 /box/pool.py
+    heisenbox test --image python:3.14-alpine --setup 'python3 -c "import traceback"' \\
+      --add examples/pool.py python3 /box/pool.py
 """
 import sys
 import threading

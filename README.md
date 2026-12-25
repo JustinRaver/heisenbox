@@ -1,6 +1,6 @@
 # heisenbox
 
-Finds the order of threads that makes a program fail, repeats it every time, and shows why.
+Searches for the order of threads that makes a program fail, repeats it every time, and shows why.
 
 Some tests fail once in ten thousand runs, and never while you are looking. heisenbox runs such a program on a small
 computer made of software. A real Linux boots on it, but nothing is left to chance: heisenbox decides which thread
@@ -9,7 +9,8 @@ away every switch that is not needed for it, and prints what is left:
 
 ```
 $ heisenbox test ./cache
-Fails: killed by SIGABRT. Found with schedule 225, after 0.2 s. 1 decision is enough to make it happen every time:
+Fails: killed by SIGABRT. Found with schedule 21, after 0.1 s. 1 decision is enough to make it
+happen every time:
 
   thread 2 (look_up)                              thread 3 (replace)
   reads cached = &block A
@@ -31,16 +32,25 @@ Fails: killed by SIGABRT. Found with schedule 225, after 0.2 s. 1 decision is en
   block A: 16 bytes, allocated by thread 1 at cache.c:14 make_entry, in malloc
            freed by thread 3 at cache.c:31 replace, in free
   block B: 16 bytes, allocated by thread 3 at cache.c:14 make_entry, in malloc
+
+  thread 2 (look_up) is killed by SIGABRT
+    [...]
+    look_up  tests/programs/cache.c:39
+
+  Run it again: heisenbox replay cache.world (2 MB, the whole box is in it)
 ```
 
 [This program](tests/programs/cache.c) looks up an entry, gives back the lock, and then uses the entry. Without
-heisenbox it failed 3 times in 80,000 runs on a Mac, and 20 times in 100,000 on Linux.
+heisenbox it did not fail once in [100,000 runs](docs/BENCHMARKS.md#the-examples-without-heisenbox) on a computer with
+four processors. Here the 21st order that heisenbox tried made it fail. The one decision that this needs is to stop
+thread 2 at line 39, although it could go on.
 
 **[Try it in your browser](https://justinraver.github.io/heisenbox/)**: the page boots the same Linux in WebAssembly,
 compiles the C code that you type, and finds the schedule that breaks it.
 
-`cache.world` is the failure as a file. `heisenbox replay` goes through it again, instruction by instruction, on any
-computer: the tests compare a hash of the whole memory between macOS and Linux, arm64 and x86-64.
+`cache.world` is the failure as a file. `heisenbox replay` goes through it again, instruction by instruction, also on
+another computer: the tests compare a hash of the whole memory between macOS and Linux, arm64 and x86-64. The file holds
+all that is in the box, also the variables of `--env`, so look at that before you give it to somebody.
 
 ## What it has found
 
@@ -48,71 +58,113 @@ The programs are not changed, and nothing in them tells heisenbox where to look.
 
 SQLite's developers could [not reproduce the WAL-reset bug](https://www.sqlite.org/wal.html#walresetbug) without a
 special hook in the code; Phil Eaton later found
-[a way without one](https://theconsensus.dev/p/2026/08/23/another-look-at-sqlite-wal-reset.html). Here it takes a test in
-which one thread writes and another one makes checkpoints: [bench/sqlite/wal.c](bench/sqlite/wal.c).
+[a way without one](https://theconsensus.dev/p/2026/08/23/another-look-at-sqlite-wal-reset.html). heisenbox needs only a
+test in which one thread writes and another one makes checkpoints: [bench/sqlite/wal.c](bench/sqlite/wal.c).
 
 ## Try it
 
+This fetches the examples and the program, for macOS 13 or later on Apple silicon. For Linux there are
+`heisenbox-linux-arm64` and `heisenbox-linux-x86_64`.
+
 ```
+git clone https://github.com/JustinRaver/heisenbox && cd heisenbox
 curl -L https://github.com/JustinRaver/heisenbox/releases/latest/download/heisenbox-macos-arm64.tar.gz | tar xz
+export PATH="$PWD/heisenbox-macos-arm64:$PATH"
 ```
 
-There is also `heisenbox-linux-arm64` and `heisenbox-linux-x86_64`. The folder contains the program and `guest.img`,
-the Linux for the box. Nothing else has to be installed.
+The folder contains the program and `guest.img`, the Linux for the box. Nothing else has to be installed.
 
 ### Build the program for the box
 
-It has to be a program for Linux on RISC-V. For most compilers this is an option. The [examples](examples) are small
-programs with a race.
+It has to be a program for Linux on RISC-V. For most compilers this is an option.
 
-**C and C++**, here with [zig](https://ziglang.org), which brings all the libraries (after `pip install ziglang`, the
-command is `python3 -m ziglang cc`):
+**C and C++**, here with [zig](https://ziglang.org), which brings all the libraries (`brew install zig`, or write
+`uvx --from ziglang python-zig` instead of `zig`). zig removes every `assert()` from `-O1` on; `-UNDEBUG` keeps them.
 
 ```
-zig cc -target riscv64-linux-musl -static -g -O1 -o cache cache.c
-zig c++ -target riscv64-linux-musl -static -g -O1 -o queue queue.cpp
+zig cc -target riscv64-linux-musl -static -g -O1 -UNDEBUG -o cache tests/programs/cache.c
 heisenbox test ./cache
+
+zig c++ -target riscv64-linux-musl -static -g -O1 -UNDEBUG -o queue examples/queue.cpp
+heisenbox test ./queue
 ```
 
 **Rust**
 
 ```
 rustup target add riscv64gc-unknown-linux-musl
-rustc -g -O --target riscv64gc-unknown-linux-musl -C target-feature=+crt-static -C linker=rust-lld withdraw.rs
+rustc -g -O --target riscv64gc-unknown-linux-musl -C target-feature=+crt-static -C linker=rust-lld examples/withdraw.rs
 heisenbox test ./withdraw
 ```
 
 **Go**
 
 ```
-GOOS=linux GOARCH=riscv64 go build withdraw.go
-heisenbox test --env GOMAXPROCS=4 ./withdraw
+GOOS=linux GOARCH=riscv64 go build examples/go/withdraw.go
+heisenbox test ./withdraw
 ```
 
-**Python, or whatever there is a container image for** (this needs Docker to fetch the image)
+heisenbox sets `GOMAXPROCS=4` for a Go program. The box has one processor, and there Go would run all goroutines on one
+thread.
+
+**Python, or another container image that there is for riscv64** (this needs Docker to fetch the image)
 
 ```
-heisenbox test --image python:3.14-alpine --add pool.py python3 /box/pool.py
+heisenbox test --image python:3.14-alpine --setup 'python3 -c "import traceback"' \
+  --add examples/pool.py python3 /box/pool.py
 ```
 
-With Python 3.13 to 3.15 the story names the lines of the script.
-
-**Several processes.** They are threads like all others, whether they share memory, files, pipes or sockets. This
-starts a PostgreSQL server once, and then tests two clients that sign up at the same moment:
+With Python 3.13 to 3.15 the story shows the lines of the scripts, in the order in which they ran:
 
 ```
-heisenbox test --image postgres:18-alpine --setup "$(cat setup.sh)" --add signup.sh /box/signup.sh
+  thread 2 (Thread-1 (take))
+      pool.py:23  if self.free == 0:
+      pool.py:25  connection = self.connect()
+      pool.py:20  return object()
+      || is stopped before
+          pool.py:20 Pool.connect
+  [...]
+  thread 3 (Thread-2 (take))
+      pool.py:23  if self.free == 0:
+        a run that passes goes on with pool.py:24 here
+      pool.py:25  connection = self.connect()
+      pool.py:20  return object()
+      pool.py:26  self.free -= 1
+      pool.py:27  self.used.append(connection)
+      pool.py:28  return connection
+  [...]
+  thread 2 (Thread-1 (take))
+      pool.py:26  self.free -= 1
+      pool.py:27  self.used.append(connection)
+      pool.py:28  return connection
+  [...]
+  thread 1 (main)
+      pool.py:37  print(len(pool.used), 'connections of 1 are in use')
+      pool.py:38  assert len(pool.used) <= 1
+```
+
+Python alone needs 60 million instructions before the first line of a script, so this takes one or two minutes and not a
+second. `--setup` runs once before the tests: here it compiles the modules that Python loads when a script fails. Set
+`sys.setswitchinterval(1e-6)` in your test, as CPython's own tests do. Otherwise a thread of Python that computes keeps
+the others waiting for 5 ms.
+
+**Several processes** work, too, whether they share memory, files, pipes or sockets. This starts a PostgreSQL server
+once, and then tests two clients that sign up at the same moment:
+
+```
+heisenbox test --image postgres:18-alpine --setup "$(cat examples/postgres/setup.sh)" \
+  --add examples/postgres/signup.sh /box/signup.sh
 ```
 
 ### What a test looks like
 
 A test fails if it exits with another code than 0, is killed by a signal, or hangs. So the program should check its
-result at the end. A few threads with a few operations are enough for most races, and the smaller the test, the
-faster the search. Sleeping costs nothing: when all threads wait, the clock jumps.
+result at the end, for example with `assert`. A few threads with a few operations are enough for most races, and the
+smaller the test, the faster the search. Sleeping costs nothing: when all threads wait, the clock jumps.
 
 The exit code is 1 if a failure was found and 0 if not. The search does the same on every computer and with any number
 of processors, so it can run in continuous integration without being flaky itself. `--json` prints the whole story for
-tools and coding agents. `heisenbox --help` lists all options.
+tools and coding agents ([docs/JSON.md](docs/JSON.md)). `heisenbox --help` lists all options.
 
 ## How it works
 
@@ -120,11 +172,12 @@ tools and coding agents. `heisenbox --help` lists all options.
   on an Apple M5. Its clock is the number of executed instructions. The same start leads to the same state, always.
 - **A real Linux.** The kernel has a few hooks: it asks the machine which thread to run. Programs, libraries and
   system calls are the real ones. It boots in less than a tenth of a second.
-- **The right places to stop.** One observed run shows which memory the threads share, and which locks they held. Only
-  there can another order change something.
+- **The right places to stop.** One observed run shows where the threads use the same memory, which locks they hold, and
+  where they call the kernel. Only there can another order change something.
 - **A search that learns.** It tries single switches, random orders, and variations of orders in which two instructions
   met as they had never met before.
-- **The shortest schedule.** Most failures need one or two switches. The rest is taken away.
+- **Nothing that is not needed.** Most failures need one or two decisions. The rest is taken away, until the failure does
+  not happen any more without any one of those that are left.
 - **The story.** The failure runs once more under observation, next to a run that passes. That shows which value was
   wrong, who wrote it, and where. Random programs that know the truth about themselves [check](tests/truth.py) that
   every sentence is right.
@@ -140,7 +193,7 @@ tools and coding agents. `heisenbox --help` lists all options.
 - **No outside world.** Only files in memory and the loopback network. What a test needs has to be in the box.
 - **Signal handlers** run where their thread happens to be. heisenbox does not look for bad places to interrupt it.
 - **Go** places its goroutines on threads by itself. heisenbox decides only between the threads.
-- **Speed.** A small program that sorts, prints and hashes was 11 times slower than on the processor itself. A search
+- **Speed.** A small program that sorts, prints and hashes was 16 times slower than on the processor itself. A search
   runs the test thousands of times, so it should be small.
 
 ## Other tools
@@ -149,8 +202,8 @@ tools and coding agents. `heisenbox --help` lists all options.
 | --- | --- |
 | [ThreadSanitizer](https://clang.llvm.org/docs/ThreadSanitizer.html) | reports data races of the order that happened, even if nothing goes wrong. It does not look for other orders, and a race between correctly locked steps is not a data race. Use both. |
 | [rr](https://rr-project.org) | records a run and repeats it on the real processor, much faster and with a debugger. Its chaos mode varies the order at random. It needs Linux and access to the performance counters of the processor. |
-| [Hermit](https://github.com/facebookexperimental/hermit) | makes unchanged x86-64 Linux programs deterministic, and can search for failing orders as well. |
-| [Shuttle](https://github.com/awslabs/shuttle), [Loom](https://github.com/tokio-rs/loom), [Coyote](https://github.com/microsoft/coyote) | test orders inside of one language (Rust, .NET). That is much faster, but the program has to use their threads and locks, or to be rewritten for them. Loom also covers weak memory. |
+| [Hermit](https://github.com/facebookexperimental/hermit) | makes unchanged x86-64 Linux programs deterministic. It can also search for orders that fail, and compare one with an order that passes to find where they differ. |
+| [Shuttle](https://github.com/awslabs/shuttle), [Loom](https://github.com/tokio-rs/loom), [Coyote](https://github.com/microsoft/coyote) | test orders inside of one language. That is much faster. A Rust program has to use the threads and locks of Shuttle or Loom, and Loom also covers weak memory. Coyote rewrites the compiled .NET program by itself. |
 | [Antithesis](https://antithesis.com) | a commercial service that runs whole systems on a deterministic machine and injects faults. [hydo](https://github.com/kakoc/hydo), [Harmony](https://github.com/pH14/harmony) and [Bedrock](https://github.com/oss-garage/bedrock) are open-source machines of this kind. |
 
 ## Build it

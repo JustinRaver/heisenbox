@@ -15,10 +15,10 @@ must_fail() {
   [ "$status" = 1 ] || { echo "no failure was found" >&2; exit 1; }
 }
 
-zig cc -target riscv64-linux-musl -static -g -O1 -o cache "$examples/../tests/programs/cache.c"
+zig cc -target riscv64-linux-musl -static -g -O1 -UNDEBUG -o cache "$examples/../tests/programs/cache.c"
 must_fail ./cache
 
-zig c++ -target riscv64-linux-musl -static -g -O1 -std=c++20 -o queue "$examples/queue.cpp"
+zig c++ -target riscv64-linux-musl -static -g -O1 -std=c++20 -UNDEBUG -o queue "$examples/queue.cpp"
 must_fail ./queue
 
 rustup -q target add riscv64gc-unknown-linux-musl
@@ -26,8 +26,8 @@ rustc -g -O --target riscv64gc-unknown-linux-musl -C target-feature=+crt-static 
 must_fail ./withdraw-rust
 
 GOOS=linux GOARCH=riscv64 go build -o withdraw-go "$examples/go/withdraw.go"
-must_fail --env GOMAXPROCS=4 ./withdraw-go
+must_fail ./withdraw-go
 
-must_fail --image python:3.14-alpine --add "$examples/pool.py" python3 /box/pool.py
+must_fail --image python:3.14-alpine --setup 'python3 -c "import traceback"' --add "$examples/pool.py" python3 /box/pool.py
 
 must_fail --image postgres:18-alpine --setup "$(cat "$examples/postgres/setup.sh")" --add "$examples/postgres/signup.sh" /box/signup.sh

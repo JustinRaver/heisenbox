@@ -24,8 +24,8 @@ commands = {
     'PostgreSQL 18, two sign-ups': [
         '--image', 'postgres:18-alpine', '--setup', (examples / 'postgres/setup.sh').read_text(),
         '--add', examples / 'postgres/signup.sh', '/box/signup.sh'],
-    'Python 3.14, connection pool': ['--image', 'python:3.14-alpine', '--add', examples / 'pool.py', 'python3', '/box/pool.py'],
-    'Go, two withdrawals': ['--env', 'GOMAXPROCS=4', options.programs / 'withdraw-go'],
+    'Python 3.14, connection pool': ['--image', 'python:3.14-alpine', '--setup', 'python3 -c "import traceback"', '--add', examples / 'pool.py', 'python3', '/box/pool.py'],
+    'Go, two withdrawals': [options.programs / 'withdraw-go'],
     'Rust, two withdrawals': [options.programs / 'withdraw-rust'],
 }
 

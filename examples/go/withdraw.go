@@ -1,7 +1,7 @@
 // Two goroutines take money from an account that has enough for one of them.
 //
 //	GOOS=linux GOARCH=riscv64 go build -o withdraw examples/go/withdraw.go
-//	heisenbox test --env GOMAXPROCS=4 ./withdraw
+//	heisenbox test ./withdraw
 package main
 
 import (
