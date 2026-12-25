@@ -87,5 +87,5 @@ jobs:
           tar -xf artifacts/programs/programs.tar
           install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
           cp artifacts/guest/guest.img .
-          cp artifacts/examples/withdraw-* programs/sqlite/
+          install -m 755 artifacts/examples/withdraw-* programs/sqlite/
           python3 bench/software.py programs/sqlite --first-seed ${{ matrix.seed }} | tee -a "$GITHUB_STEP_SUMMARY"

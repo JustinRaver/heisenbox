@@ -2,7 +2,8 @@
 """Usage: table.py RESULTS.json... [--save SHORT.json]
 
 Joins results of run.py (files are called SEARCH-SEED.json, or were made by --save) and prints
-them as a Markdown table next to the numbers that others have published."""
+them as a Markdown table next to the numbers that others have published: the mean number of runs
+up to the first failure."""
 import argparse, json, pathlib, statistics
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -33,8 +34,7 @@ published = {line[0]: dict(zip(lines[0][1:], line[1:])) for line in lines[1:]}
 
 
 def mean(some):
-    """The mean number of schedules to the first failure, like in the publications."""
-    found = [r['schedule'] for r in some if r.get('found')]
+    found = [r['schedule'] + 1 for r in some if r.get('found')]
     if not found:
         return '-'
     star = '' if len(found) == len(some) else f' ({len(found)} of {len(some)})'
@@ -43,16 +43,21 @@ def mean(some):
 
 searches = [s for s in ('guided', 'pct', 'random') if s in runs]
 others = ['RFF', 'PERIOD', 'POS', 'PCT3']
-print('| Program | ' + ' | '.join(searches) + ' | switches | ' + ' | '.join(others) + ' |')
+always_fail = {name for name in runs[searches[0]]
+               if all(r.get('found') and r['schedule'] == 0 for s in searches for r in runs[s][name])}
+print('| Program | ' + ' | '.join(searches) + ' | decisions | ' + ' | '.join(others) + ' |')
 print('|---|' + '---:|' * (len(searches) + 1 + len(others)))
 for name in runs[searches[0]]:
+    if name in always_fail:
+        continue
     cells = [mean(runs[s][name]) for s in searches]
     needed = [r['switches'] for s in searches for r in runs[s][name] if r.get('found')]
     cells.append(str(min(needed)) if needed else '')
     cells += [published.get(name, {}).get(o, '') for o in others]
     print(f'| {name} | ' + ' | '.join(cells) + ' |')
 
-print()
+print(f'\nThe other {len(always_fail)} programs fail in the first run, whatever the seed: '
+      + ', '.join(sorted(name.split('/')[1] for name in always_fail)) + '.\n')
 for search in searches:
     programs = runs[search]
     trials = [r for some in programs.values() for r in some]
