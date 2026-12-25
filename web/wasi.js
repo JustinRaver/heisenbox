@@ -3,7 +3,8 @@
 const OK = 0, BAD_FILE = 8, INVALID = 28, NO_ENTRY = 44;
 const CHARACTER_DEVICE = 2, DIRECTORY = 3, REGULAR_FILE = 4;
 const CREATE = 1, TRUNCATE = 8;
-const ROOT = 3;
+const ALL_RIGHTS = ~0n, SEEK_AND_TELL = 0b100100n;
+const ERRORS = 2, ROOT = 3;
 
 class Exit extends Error {
   constructor(code) {
@@ -13,11 +14,10 @@ class Exit extends Error {
 }
 
 // Runs the program with these arguments and files ({ name: Uint8Array }). `write` gets what it
-// prints: (1 or 2, text). Returns the exit code. Files that it creates are added to `files`.
+// prints: (1 or 2, bytes). Returns the exit code. Files that it creates are added to `files`.
 export async function run(module, args, files, write) {
   const names = ['heisenbox', ...args].map((text) => new TextEncoder().encode(`${text}\0`));
   const open = new Map([[ROOT, { directory: true }]]);
-  const decoders = { 1: new TextDecoder(), 2: new TextDecoder() };
   let next = ROOT + 1, memory;
 
   const view = () => new DataView(memory.buffer);
@@ -94,8 +94,9 @@ export async function run(module, args, files, write) {
       if (!file && fd > 2) return BAD_FILE;
       bytes(at, 24).fill(0);
       view().setUint8(at, !file ? CHARACTER_DEVICE : file.directory ? DIRECTORY : REGULAR_FILE);
-      view().setBigUint64(at + 8, ~0n, true);
-      view().setBigUint64(at + 16, ~0n, true);
+      // Without these two rights it is a terminal for the C library, and heisenbox shows its progress there.
+      view().setBigUint64(at + 8, fd === ERRORS ? ALL_RIGHTS & ~SEEK_AND_TELL : ALL_RIGHTS, true);
+      view().setBigUint64(at + 16, ALL_RIGHTS, true);
       return OK;
     },
     fd_fdstat_set_flags: () => OK,
@@ -144,7 +145,7 @@ export async function run(module, args, files, write) {
     fd_write(fd, list, count, at) {
       const from = pieces(list, count), file = open.get(fd);
       if (!file && fd > 2) return BAD_FILE;
-      if (!file) for (const piece of from) write(fd, decoders[fd].decode(piece, { stream: true }));
+      if (!file) for (const piece of from) if (piece.length) write(fd, piece.slice());
       view().setUint32(at, file ? append(file, from) : from.reduce((sum, piece) => sum + piece.length, 0), true);
       return OK;
     },

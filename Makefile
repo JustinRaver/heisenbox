@@ -28,6 +28,15 @@ WASM_OBJECTS = $(patsubst src/%.c,build/web/%.o,$(wildcard src/*.c)) build/web/m
 web/heisenbox.wasm: $(WASM_OBJECTS)
 	$(WASM_CC) $(WASM_FLAGS) -s -Wl,-z,stack-size=1048576 -o $@ $^
 
+# The file system of the box in which the page compiles.
+web/compiler/compiler.tar: web/compiler/build.sh web/compiler/compile.c web/compiler/config.h web/compiler/fetch.sh | build
+	sh web/compiler/fetch.sh build/tinycc
+	docker build -q -t heisenbox-toolchain guest
+	docker run --rm --network none -v "$(CURDIR)/web/compiler:/w" -v "$(CURDIR)/build/tinycc:/tinycc:ro" heisenbox-toolchain sh /w/build.sh
+
+page: web/heisenbox.wasm web/compiler/compiler.tar
+	sh web/build.sh build/site
+
 build/web/%.o: src/%.c $(wildcard src/*.h) src/interp.inc Makefile | build
 	$(WASM_CC) $(WASM_FLAGS) $(FLAGS) -c -o $@ $<
 
@@ -49,4 +58,4 @@ test: heisenbox $(TESTS)
 clean:
 	rm -rf build heisenbox
 
-.PHONY: test guest clean
+.PHONY: test guest page clean

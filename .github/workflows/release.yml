@@ -32,6 +32,9 @@ jobs:
           done
           # guest.img contains Linux, so its source belongs next to it (GPL-2.0, section 3).
           sh guest/fetch.sh release
+          # The page contains TinyCC (LGPL-2.1).
+          sh web/compiler/fetch.sh tinycc
+          git -C tinycc archive --prefix=tinycc/ -o "$PWD/release/tinycc-$(git -C tinycc rev-parse --short HEAD).tar.gz" HEAD
           (cd release && sha256sum * > SHA256SUMS)
       - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes release/*
         env:

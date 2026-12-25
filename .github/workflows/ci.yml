@@ -85,6 +85,52 @@ jobs:
           name: examples
           path: programs/withdraw-*
 
+  page:
+    name: the page, compared with the command line
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: actions/cache@v6
+        with:
+          path: |
+            web/compiler/compiler.tar
+            web/compiler/licences.txt
+          key: compiler-${{ hashFiles('web/compiler/*', 'guest/Dockerfile') }}
+      - run: |
+          mkdir -p build
+          cp artifacts/guest/guest.img build/
+          install -m 755 artifacts/heisenbox-linux-x86_64/heisenbox heisenbox
+          python3 -m venv tools && tools/bin/pip install -q ziglang
+          [ ! -f web/compiler/compiler.tar ] || touch web/compiler/compiler.tar
+          make -j4 page WASM_CC="$PWD/tools/bin/python -m ziglang cc -target wasm32-wasi"
+          node tests/web_test.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: build/site
+
+  explanations:
+    name: random programs, whose explanations have to be true
+    needs: test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - run: |
+          install -m 755 artifacts/heisenbox-linux-arm64/heisenbox heisenbox
+          cp artifacts/guest/guest.img .
+          docker build -q -t heisenbox-toolchain guest
+          python3 tests/truth.py --programs 60 --seeds 2
+
   sanitizers:
     needs: guest
     runs-on: ubuntu-24.04

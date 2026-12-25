@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>heisenbox in your browser</title>
+  <meta name="description" content="Type a C program with threads. Your browser boots Linux, tries hundreds of thread schedules, and shows the smallest one that makes the program fail.">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="page.css">
+  <script type="module" src="page.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="name" href="https://github.com/JustinRaver/heisenbox">heisenbox</a>
+    <nav aria-label="Project">
+      <a href="https://github.com/JustinRaver/heisenbox#readme">README</a>
+      <a href="https://github.com/JustinRaver/heisenbox/blob/main/docs/DESIGN.md">Design</a>
+      <a href="https://github.com/JustinRaver/heisenbox/blob/main/docs/BENCHMARKS.md">Benchmarks</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="opening">
+      <h1 id="claim"></h1>
+      <p>heisenbox finds the thread schedule that makes a program fail every time. Here it runs in your browser: it boots a real Linux, compiles the code below in there, and tries one schedule after the other until the program breaks. Change the code and try again.</p>
+    </section>
+
+    <section class="bench" aria-label="Try it">
+      <div class="source">
+        <div class="bar">
+          <label for="example">Program</label>
+          <select id="example"></select>
+          <span class="space"></span>
+          <button id="run" class="primary" type="button">Find the failure</button>
+        </div>
+        <div class="editor">
+          <div class="scroll">
+            <pre class="numbers" aria-hidden="true"></pre>
+            <div class="text">
+              <pre class="paint" aria-hidden="true"></pre>
+              <textarea id="code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-label="C source, main.c"></textarea>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="result" id="result"></div>
+      <p id="status" class="unseen" role="status"></p>
+    </section>
+
+    <section class="notes">
+      <div>
+        <h2>What runs here</h2>
+        <p>An emulator of a RISC-V computer with one processor, written in C and compiled to WebAssembly. In it run Linux 6.18, the compiler TinyCC and your program. Since heisenbox is the whole computer, it decides after every instruction which thread goes on, and it can repeat every run exactly.</p>
+        <p>Nothing leaves your browser. The page loads about 4 MB.</p>
+      </div>
+      <div>
+        <h2>What the command line adds</h2>
+        <p>It uses all processors of your computer, is about twice as fast on each, and runs container images as well as single programs: C, C++, Rust, Go, Python, PostgreSQL. A failure that this page has saved repeats there, too:</p>
+        <pre class="command">heisenbox replay main.world</pre>
+      </div>
+      <div>
+        <h2>Look at a saved failure</h2>
+        <p>heisenbox saves a failure as a <code>.world</code> file: the program, its files and the schedule. Drop one anywhere on this page to see what happens in it. It stays on your computer.</p>
+        <label class="file">Open a .world file<input id="world" type="file" accept=".world"></label>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <p>heisenbox is free software under the <a href="https://github.com/JustinRaver/heisenbox/blob/main/LICENSE">MIT licence</a>. The page also carries the <a href="https://github.com/JustinRaver/heisenbox/tree/main/guest">Linux kernel</a> (GPL-2.0), <a href="https://github.com/TinyCC/tinycc">TinyCC</a> (LGPL-2.1) and <a href="https://musl.libc.org">musl</a> (MIT). These are <a href="licences.txt">their licences</a>, and <a href="https://github.com/JustinRaver/heisenbox/releases">their sources</a> lie next to every release.</p>
+  </footer>
+</body>
+</html>

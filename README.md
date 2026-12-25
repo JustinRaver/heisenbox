@@ -12,8 +12,14 @@ $ heisenbox test ./cache
 Fails: killed by SIGABRT. Found with schedule 225, after 0.2 s. 1 decision is enough to make it happen every time:
 
   thread 2 (look_up)                              thread 3 (replace)
+  reads cached = &block A
+      cache.c:37 look_up
   || is stopped before
       cache.c:39 look_up
+                                                  reads cached = &block A
+                                                      cache.c:28 replace
+                                                  writes cached = &block B (was &block A)
+                                                      cache.c:29 replace
                                                   writes block A = -1 (was 1)
                                                       cache.c:21 drop
   |> goes on
@@ -24,12 +30,14 @@ Fails: killed by SIGABRT. Found with schedule 225, after 0.2 s. 1 decision is en
 
   block A: 16 bytes, allocated by thread 1 at cache.c:14 make_entry, in malloc
            freed by thread 3 at cache.c:31 replace, in free
-
-  Run it again: heisenbox replay cache.world
+  block B: 16 bytes, allocated by thread 3 at cache.c:14 make_entry, in malloc
 ```
 
 [This program](tests/programs/cache.c) looks up an entry, gives back the lock, and then uses the entry. Without
 heisenbox it failed 3 times in 80,000 runs on a Mac, and 20 times in 100,000 on Linux.
+
+**[Try it in your browser](https://justinraver.github.io/heisenbox/)**: the page boots the same Linux in WebAssembly,
+compiles the C code that you type, and finds the schedule that breaks it.
 
 `cache.world` is the failure as a file. `heisenbox replay` goes through it again, instruction by instruction, on any
 computer: the tests compare a hash of the whole memory between macOS and Linux, arm64 and x86-64.
@@ -87,6 +95,8 @@ heisenbox test --env GOMAXPROCS=4 ./withdraw
 heisenbox test --image python:3.14-alpine --add pool.py python3 /box/pool.py
 ```
 
+With Python 3.13 to 3.15 the story names the lines of the script.
+
 **Several processes.** They are threads like all others, whether they share memory, files, pipes or sockets. This
 starts a PostgreSQL server once, and then tests two clients that sign up at the same moment:
 
@@ -116,7 +126,8 @@ tools and coding agents. `heisenbox --help` lists all options.
   met as they had never met before.
 - **The shortest schedule.** Most failures need one or two switches. The rest is taken away.
 - **The story.** The failure runs once more under observation, next to a run that passes. That shows which value was
-  wrong, who wrote it, and where.
+  wrong, who wrote it, and where. Random programs that know the truth about themselves [check](tests/truth.py) that
+  every sentence is right.
 
 [docs/DESIGN.md](docs/DESIGN.md) explains each part.
 
@@ -133,6 +144,7 @@ tools and coding agents. `heisenbox --help` lists all options.
 - **RISC-V builds only.** A bug in code that exists only for x86 or arm64 is not there.
 - **No proof.** "No failure found" is about the orders that were tried.
 - **No outside world.** Only files in memory and the loopback network. What a test needs has to be in the box.
+- **Signal handlers** run where their thread happens to be. heisenbox does not look for bad places to interrupt it.
 - **Go** places its goroutines on threads by itself. heisenbox decides only between the threads.
 - **Speed.** A small program that sorts, prints and hashes was 11 times slower than on the processor itself. A search
   runs the test thousands of times, so it should be small.

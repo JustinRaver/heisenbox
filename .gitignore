@@ -3,3 +3,5 @@
 *.world
 .DS_Store
 /web/heisenbox.wasm
+/web/compiler/compiler.tar
+/web/compiler/licences.txt
