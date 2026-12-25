@@ -4,18 +4,24 @@ import { element, showStory } from './story.js';
 // How often each program fails when it simply runs: measured with bench/often.sh.
 const EXAMPLES = [
   { file: 'cache.c', name: 'A cache behind a lock', runs: 100000, fails: 0 },
-  { file: 'stack.c', name: 'A stack without locks', runs: 100000, fails: 1 },
-  { file: 'transfer.c', name: 'Two bank transfers', runs: 100000, fails: 0 },
-  { file: 'queue.c', name: 'A queue with a condition', runs: 100000, fails: 151 },
+  { file: 'stack.c', name: 'A stack without locks', runs: 100000, fails: 0 },
+  { file: 'transfer.c', name: 'Two bank transfers', runs: 100000, fails: 58 },
+  { file: 'queue.c', name: 'A queue with a condition', runs: 100000, fails: 6 },
   { file: 'answer.c', name: 'A question with a timeout', runs: 100000, fails: 0 },
-  { file: 'once.c', name: 'Two processes, one file', runs: 100000, fails: 1169 },
+  { file: 'once.c', name: 'Two processes, one file', runs: 100000, fails: 401 },
 ];
 const SCHEDULES = 2000, MORE = 20000;
-const OWN = 'own';
+const OWN = 'own.c';
+// return_call, in the smallest module that uses it
+const TAIL_CALL = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11);
 
 const $ = (selector) => document.querySelector(selector);
-const result = $('#result'), button = $('#run'), select = $('#example'), claim = $('#claim'), bench = $('.bench'), status = $('#status');
-const editor = createEditor($('.editor'), () => chosen !== OWN && choose(OWN));
+const result = $('#result'), button = $('#run'), undo = $('#undo'), select = $('#example'), claim = $('#claim'), bench = $('.bench'), status = $('#status');
+const changed = new Map();  // the visitor's text, by file
+const editor = createEditor($('.editor'), () => {
+  changed.set(chosen, editor.code);
+  showClaim();
+});
 let chosen, worker;
 
 // ---- what the worker needs ----
@@ -28,6 +34,7 @@ async function unpacked(name) {
 
 let loading;
 function load() {
+  if (!WebAssembly.validate(TAIL_CALL)) return Promise.reject(new Error('This browser is too old: its WebAssembly has no tail calls. New versions of Chrome, Edge, Firefox and Safari have them.'));
   loading ??= Promise.all([
     fetch('heisenbox.wasm').then(async (response) => WebAssembly.compile(await response.arrayBuffer())),
     unpacked('guest.img.gz'),
@@ -91,10 +98,11 @@ const capital = (text) => text[0].toUpperCase() + text.slice(1);
 
 function showFailure({ story, world, seconds: took }) {
   const { failure, schedule, switches } = story;
+  const isUnfinished = failure.hangs && !failure.outcome.includes('every thread waits');
   const found = !world
     ? 'This is what the saved schedule does, step by step.'
     : schedule === 0
-      ? 'It fails without any forced switch, whenever each thread keeps the processor until it has to wait.'
+      ? `It fails without any forced switch, whenever each thread keeps the processor until it has to wait.${isUnfinished ? ' If it is only slow, let it do less.' : ''}`
       : `Schedule ${count(schedule)} did it. All ${count(story.schedules)} runs took ${seconds(took)}. ${switches === 1 ? 'One decision is' : `${switches} decisions are`} enough to make it happen every time.`;
   show(headline(capital(failure.outcome), found), ...showStory(failure, mark), world && saved(world));
 }
@@ -123,11 +131,19 @@ function setBusy(busy) {
   document.body.classList.toggle('busy', busy);
 }
 
+let clock;
 function stop() {
+  clearInterval(clock);
   worker?.terminate();
   worker = undefined;
   setBusy(false);
   showStages();
+}
+
+// Nothing comes from the box until the first run has ended, and one that never ends is stopped only after a while.
+function countSeconds() {
+  const start = performance.now();
+  return setInterval(() => showStages('search', `the first one, in the plain order: ${Math.round((performance.now() - start) / 1000)} s`), 1000);
 }
 
 async function work(job) {
@@ -149,12 +165,17 @@ function find(schedules = SCHEDULES) {
     const made = await ask({ ...box, job: 'compile', source: editor.code });
     if (made.problem) return showProblem(made);
     showStages('search', 'the first one, in the plain order');
+    clearInterval(clock);
+    clock = countSeconds();
     const found = await ask({ ...box, job: 'test', program: made.compiled, schedules }, (progress) => {
       const failing = progress.match(/^schedule (\d+) fails/);
-      const tried = progress.match(/^(\d+) schedules/);
+      const tried = progress.match(/^(\d+) schedules?,/);
+      if (!failing && !tried) return;
+      clearInterval(clock);
       if (failing) showStages('shorten', `schedule ${count(Number(failing[1]))}, until every decision in it is needed`);
-      else if (tried) showStages('search', `${count(Number(tried[1]))} of ${count(schedules)}`);
+      else showStages('search', `${count(Number(tried[1]))} of ${count(schedules)}`);
     });
+    clearInterval(clock);
     if (found.problem) showProblem(found);
     else if (found.story.found) showFailure(found);
     else showNothing(found, schedules);
@@ -166,27 +187,33 @@ function open(file) {
   claim.textContent = `What happens in ${file.name}`;
   return work(async (box) => {
     showStages('search', `replaying ${file.name}`);
-    const replayed = await ask({ ...box, job: 'replay', world: new Uint8Array(await file.arrayBuffer()) }, () => {});
+    const replayed = await ask({ ...box, job: 'replay', name: file.name, world: new Uint8Array(await file.arrayBuffer()) }, () => {});
     if (replayed.problem) showProblem(replayed);
     else showFailure(replayed);
   });
 }
 
 function sayHowOften({ runs, fails }) {
-  if (!fails) return `This program did not fail once in ${count(runs)} runs. It has a bug.`;
-  return `This program fails ${fails === 1 ? 'once' : `${count(fails)} times`} in ${count(runs)} runs.`;
+  if (!fails) return `Run normally on a real computer, this program did not fail once in ${count(runs)} runs. It has a bug.`;
+  return `Run normally on a real computer, this program fails ${fails === 1 ? 'once' : `${count(fails)} times`} in ${count(runs)} runs.`;
+}
+
+function showClaim() {
+  const example = !changed.has(chosen) && EXAMPLES.find(({ file }) => file === chosen);
+  claim.textContent = example ? sayHowOften(example) : 'How can your program fail?';
+  undo.hidden = !changed.has(chosen);
 }
 
 async function choose(file) {
+  if (document.body.classList.contains('busy')) stop();
   chosen = file;
   select.value = file;
   $('.editor').classList.toggle('own', file === OWN);
   bench.classList.remove('alone');
-  const example = EXAMPLES.find((one) => one.file === file);
-  claim.textContent = example ? sayHowOften(example) : 'How can your program fail?';
-  if (!example) return;
-  if (worker && document.body.classList.contains('busy')) stop();
-  editor.code = await (await fetch(`examples/${file}`)).text();
+  showClaim();
+  const code = changed.get(file) ?? (await (await fetch(`examples/${file}`)).text());
+  if (chosen !== file) return;
+  editor.code = code;
   history.replaceState(null, '', file === EXAMPLES[0].file ? location.pathname : `#${file.replace('.c', '')}`);
   showStages();
 }
@@ -196,6 +223,10 @@ select.replaceChildren(
   element('option', { value: OWN }, 'Your own'),
 );
 select.addEventListener('change', () => choose(select.value));
+undo.addEventListener('click', () => {
+  changed.delete(chosen);
+  choose(chosen);
+});
 button.addEventListener('click', () => (document.body.classList.contains('busy') ? stop() : find()));
 $('#world').addEventListener('change', (event) => event.target.files[0] && open(event.target.files[0]));
 
@@ -210,5 +241,5 @@ addEventListener('drop', (event) => {
   if (event.dataTransfer.files[0]) open(event.dataTransfer.files[0]);
 });
 
-await choose(EXAMPLES.find(({ file }) => `#${file}` === `${location.hash}.c`)?.file ?? EXAMPLES[0].file);
+await choose([...EXAMPLES.map(({ file }) => file), OWN].find((file) => `#${file}` === `${location.hash}.c`) ?? EXAMPLES[0].file);
 if (!navigator.connection?.saveData) load().catch(() => {});

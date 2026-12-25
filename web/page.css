@@ -292,8 +292,9 @@ footer p { max-width: 90ch; }
   .opening h1 { font-size: 1.625rem; }
   .bench { grid-template-columns: minmax(0, 1fr); gap: 24px; }
   .scroll { max-height: 46vh; }
-  .bar label { display: none; }
-  .bar { padding-left: 8px; }
+  .bar label, .bar .space { display: none; }
+  .bar { flex-wrap: wrap; justify-content: flex-end; padding-left: 8px; }
+  .bar select { flex: 1 1 130px; }
   .result { min-height: 0; }
   .notes { margin-top: 40px; }
 }

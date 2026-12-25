@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>heisenbox in your browser</title>
-  <meta name="description" content="Type a C program with threads. Your browser boots Linux, tries hundreds of thread schedules, and shows the smallest one that makes the program fail.">
+  <meta name="description" content="Type a C program with threads. Your browser boots Linux, tries hundreds of thread schedules, and shows what the threads did when the program failed.">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="page.css">
   <script type="module" src="page.js"></script>
@@ -23,7 +23,7 @@
   <main>
     <section class="opening">
       <h1 id="claim"></h1>
-      <p>heisenbox finds the thread schedule that makes a program fail every time. Here it runs in your browser: it boots a real Linux, compiles the code below in there, and tries one schedule after the other until the program breaks. Change the code and try again.</p>
+      <p>heisenbox looks for the order of threads that makes a program fail, and repeats it every time. Here it runs in your browser: it boots a real Linux, compiles the code below in there, and tries one order after the other until the program breaks. Change the code and try again.</p>
     </section>
 
     <section class="bench" aria-label="Try it">
@@ -32,6 +32,7 @@
           <label for="example">Program</label>
           <select id="example"></select>
           <span class="space"></span>
+          <button id="undo" type="button" hidden>Undo changes</button>
           <button id="run" class="primary" type="button">Find the failure</button>
         </div>
         <div class="editor">
@@ -69,7 +70,7 @@
   </main>
 
   <footer>
-    <p>heisenbox is free software under the <a href="https://github.com/JustinRaver/heisenbox/blob/main/LICENSE">MIT licence</a>. The page also carries the <a href="https://github.com/JustinRaver/heisenbox/tree/main/guest">Linux kernel</a> (GPL-2.0), <a href="https://github.com/TinyCC/tinycc">TinyCC</a> (LGPL-2.1) and <a href="https://musl.libc.org">musl</a> (MIT). These are <a href="licences.txt">their licences</a>, and <a href="https://github.com/JustinRaver/heisenbox/releases">their sources</a> lie next to every release.</p>
+    <p>heisenbox is free software under the <a href="https://github.com/JustinRaver/heisenbox/blob/main/LICENSE">MIT licence</a>. The page also carries the <a href="https://github.com/JustinRaver/heisenbox/tree/main/guest">Linux kernel</a> (GPL-2.0), <a href="https://github.com/TinyCC/tinycc">TinyCC</a> (LGPL-2.1) and <a href="https://musl.libc.org">musl</a> (MIT). These are <a href="licences.txt">their licences</a>. The sources of Linux and TinyCC lie next to every <a href="https://github.com/JustinRaver/heisenbox/releases">release</a>.</p>
   </footer>
 </body>
 </html>

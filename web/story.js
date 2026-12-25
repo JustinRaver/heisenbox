@@ -28,13 +28,14 @@ function lanesOf(failure) {
 const byThread = (number) => (number ? `by thread ${number}` : 'by a thread that does not exist here,');
 
 function describe(step) {
-  const { expected } = step;
+  const { expected, passing_run_goes_on: other } = step;
   return [
     element('span', { class: 'what' }, step.text),
     step.place && element('span', { class: 'place' }, step.place),
     expected && element('span', { class: 'expected' }, expected.text),
     expected?.block && element('span', { class: 'place' }, `allocated ${byThread(expected.block.allocated_by)} at ${expected.block.place}`),
     expected?.place && element('span', { class: 'place' }, `written ${byThread(expected.written_by)} at ${expected.place}`),
+    other && element('span', { class: 'expected' }, `a run that passes goes on with line ${other.line} here`),
   ];
 }
 

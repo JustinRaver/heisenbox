@@ -45,9 +45,9 @@ async function test({ module, files, program, schedules }) {
   return { story: JSON.parse(decode(out)), world: box['main.world'], seconds: (performance.now() - start) / 1000 };
 }
 
-async function replay({ module, files, world }) {
+async function replay({ module, files, name, world }) {
   const start = performance.now();
-  const { code, out, errors } = await heisenbox(module, ['replay', '--json', 'saved.world'], { 'guest.img': files.guest, 'saved.world': world });
+  const { code, out, errors } = await heisenbox(module, ['replay', '--json', '--', name], { 'guest.img': files.guest, [name]: world });
   if (code > 1) return { problem: 'heisenbox', text: errors };
   return { story: JSON.parse(decode(out)), seconds: (performance.now() - start) / 1000 };
 }
