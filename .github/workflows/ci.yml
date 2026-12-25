@@ -4,6 +4,10 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    inputs:
+      without-macos:
+        description: Machines with macOS are scarce and can keep the others waiting
+        type: boolean
 permissions:
   contents: read
 
@@ -26,14 +30,13 @@ jobs:
           name: guest
           path: build/guest.img
 
-  test:
+  linux:
     name: ${{ matrix.name }}
     needs: guest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64, runner: macos-26 }
           - { name: linux-arm64, runner: ubuntu-24.04-arm }
           - { name: linux-x86_64, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
@@ -45,12 +48,8 @@ jobs:
           path: build
       - name: Build and test
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            docker build -q -t compilers -f .github/Dockerfile .github
-            docker run --rm -v "$PWD:/src" -w /src compilers make -s test LDFLAGS=-static
-          else
-            make -s test CFLAGS="-O2 -g -mmacosx-version-min=13.0"
-          fi
+          docker build -q -t compilers -f .github/Dockerfile .github
+          docker run --rm -v "$PWD:/src" -w /src compilers make -s test LDFLAGS=-static
       - uses: actions/upload-artifact@v7
         with:
           name: states-${{ matrix.name }}
@@ -60,9 +59,31 @@ jobs:
           name: heisenbox-${{ matrix.name }}
           path: heisenbox
 
+  macos:
+    name: macos-arm64
+    needs: guest
+    if: ${{ !inputs.without-macos }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: guest
+          path: build
+      - name: Build and test
+        run: make -s test CFLAGS="-O2 -g -mmacosx-version-min=13.0"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: states-macos-arm64
+          path: build/states.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: heisenbox-macos-arm64
+          path: heisenbox
+
   examples:
     name: the examples, as in the README
-    needs: test
+    needs: linux
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
@@ -87,7 +108,7 @@ jobs:
 
   page:
     name: the page, compared with the command line
-    needs: test
+    needs: linux
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -118,7 +139,7 @@ jobs:
 
   explanations:
     name: random programs, whose explanations have to be true
-    needs: test
+    needs: linux
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
@@ -148,7 +169,7 @@ jobs:
 
   same-everywhere:
     name: the same machine on all of them
-    needs: test
+    needs: [linux, macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
