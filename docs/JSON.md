@@ -94,14 +94,14 @@ Fields of an `access` step:
 | Field | Type | Meaning |
 |---|---|---|
 | `access` | string | `read`, `write`, `atomic-read` or `atomic` |
-| `memory` | string | a name for the memory, such as `balance` |
+| `memory` | string | a name for the memory, such as `balance`, `box.is_closed` or `queue.items[2].id`: the member or element that has all the bytes, as far as debug information tells. `+4` behind it is an offset in bytes |
 | `address` | number, unsigned 64-bit | virtual address |
 | `size` | number | bytes |
 | `value` | number, unsigned 64-bit | what was read or written |
 | `old` | number, unsigned 64-bit | what was there before; for a read, the same as `value` |
 | `after_free` | boolean | the block was freed already |
 | `by_kernel` | boolean | only if true: the kernel did it for the thread |
-| `points_to` | string | only if `value` is an address: of what |
+| `points_to` | string | only if `value` is an address: of what, such as `queue.items[2]` or `block A` |
 | `old_pointed_to` | string | the same for `old` |
 | `expected` | object | only at the read where this run differs from a run that passes |
 

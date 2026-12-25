@@ -176,18 +176,18 @@ def one_instruction_for_many_variables(box):
 @test
 def neighbouring_fields(box):
     failure = box.search('fields')['failure']
-    equal(decisive(failure), ((4, 's', 0), (42, 2, 'fields.c:8 put_data')))
+    equal(decisive(failure), ((4, 's.data', 0), (42, 2, 'fields.c:8 put_data')))
     equal([(s['thread'], s['text'], 'place' in s) for s in failure['steps'] if s['step'] == 'stop'], [(2, 'could begin now, but is left waiting', False)])
 
 
 @test
 def memory_that_the_kernel_writes(box):
     failure = box.search('receive')['failure']
-    equal(decisive(failure), ((3, 'record', 0), (7, 2, 'receive.c:10 receive, in read')))
+    equal(decisive(failure), ((3, 'record[0]', 0), (7, 2, 'receive.c:10 receive, in read')))
     failure = box.search('receive', arguments=['torn'])['failure']
     steps = [(s['thread'], s['access'], s['memory'], s['value'], s.get('by_kernel', False)) for s in failure['steps'] if s['step'] == 'access']
-    equal(steps, [(3, 'read', 'record', 0, False), (2, 'write', 'record', 7 << 32 | 7, True), (2, 'write', 'record', 8 << 32 | 8, True),
-                  (3, 'read', 'record+4', 8, False)])
+    equal(steps, [(3, 'read', 'record[0]', 0, False), (2, 'write', 'record', 7 << 32 | 7, True), (2, 'write', 'record', 8 << 32 | 8, True),
+                  (3, 'read', 'record[1]', 8, False)])
 
 
 @test

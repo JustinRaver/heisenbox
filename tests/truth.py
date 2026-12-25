@@ -104,13 +104,11 @@ class Program:
     def build(self):
         r = self.random
         self.variables = {}  # name in C -> (name in the story, type, size, signed)
-        offset, fields = 0, []
+        fields = []
         for i in range(r.randint(2, 6)):
             kind, size, signed = r.choice(TYPES)
-            offset = (offset + size - 1) // size * size
             fields.append(f"{kind} m{i};")
-            self.variables[f"s.m{i}"] = ("s" + (f"+{offset}" if offset else ""), kind, size, signed)
-            offset += size
+            self.variables[f"s.m{i}"] = (f"s.m{i}", kind, size, signed)
         self.put("static volatile struct { " + " ".join(fields) + " } s;")
         for i in range(r.randint(1, 5)):
             kind, size, signed = r.choice(TYPES)
@@ -452,6 +450,12 @@ class Checker:
             copied = in_block and any(self.role(writer) == r and self.is_at(stack, r, line) for r, line in self.p.resizes[place[0]])
             self.claim("writer", copied or (self.role(writer) == role and self.is_at(stack, role, line)), f"{text}: role{role} writes that at line {line}")
 
+    def check_name(self, step):
+        """Every access to the structure is one to a single member."""
+        if re.match(r"s\b", step["memory"]):
+            sizes = {story: size for story, _, size, _ in self.p.variables.values()}
+            self.claim("member", sizes.get(step["memory"]) == step["size"], f"{step['size']} bytes in '{step['text']}'")
+
     def check_pointer(self, step, target, what):
         if step["memory"] not in self.p.slots or not target:
             return
@@ -485,6 +489,7 @@ class Checker:
         if step["step"] != "access":
             return
         self.check_text(step)
+        self.check_name(step)
         if step["access"] in ("write", "atomic"):
             self.check_value("value", step, step["value"], thread, step["stack"])
             self.check_value("old value", step, step["old"])
